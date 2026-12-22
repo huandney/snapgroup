@@ -54,6 +54,8 @@ pub enum Command {
     },
     /// Gerencia a lixeira: restaura grupos ou apaga de vez
     Trash,
+    /// Mostra o que ocupa o disco e quais checkpoints liberam mais espaço
+    Space,
     /// Diagnostica o boot e oferece correção assistida quando necessário
     Doctor {
         /// Root do sistema alvo (ex: /mnt em recuperação por Live-USB)

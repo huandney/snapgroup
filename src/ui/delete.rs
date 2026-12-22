@@ -34,7 +34,7 @@ pub(crate) enum Estimate {
 
 /// Rosa dos checkpoints fixos: longe do amarelo ("agora") e do azul-claro
 /// ("no purge") que marcam a seleção.
-const FIXED_COLOR: u8 = 211;
+pub(crate) const FIXED_COLOR: u8 = 211;
 
 /// Para onde a seleção vai, e com isso o título, o rodapé e o bloco de espaço.
 #[derive(Clone, Copy, PartialEq)]
