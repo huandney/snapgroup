@@ -93,7 +93,7 @@ pub(crate) struct DeleteContext<'a> {
     pub(crate) origins: &'a HashMap<GroupId, String>,
     pub(crate) orphans: &'a [OrphanBackup],
     pub(crate) mode: Mode,
-    /// Um por grupo na lixeira; vazio no `delete`.
+    /// Um por grupo da lixeira, na ordem de `groups`; vazio no `delete`.
     pub(crate) purge_due: &'a [PurgeDue],
     /// O que abre marcado e a tecla `r` remarca. Só no `space`.
     pub(crate) recommended: Option<&'a DeletePlan>,
@@ -302,7 +302,7 @@ fn pick(
                 &mut sel.groups,
                 (ctx.mode.trashed()..ctx.groups.len()).filter(|&i| !group::is_auto(&ctx.groups[i])),
             ),
-            Key::Char('v') => toggle_all(
+            Key::Char('v') if ctx.mode.trashed() == 0 => toggle_all(
                 &mut sel.groups,
                 (0..ctx.purge_due.len()).filter(|&i| ctx.purge_due[i].expired),
             ),
@@ -401,7 +401,8 @@ fn render(
     if live.iter().any(|g| !group::is_auto(g)) {
         keys.push("f fixos");
     }
-    if ctx.purge_due.iter().any(|due| due.expired) {
+    // No `space`, `l` já marca a lixeira, e as dicas não caberiam em 80 colunas.
+    if ctx.mode.trashed() == 0 && ctx.purge_due.iter().any(|due| due.expired) {
         keys.push("v vencidos");
     }
     if matches!(ctx.mode, Mode::Space { .. }) {
@@ -687,7 +688,10 @@ fn group_section(
         fit_name_and_origin(wanted_name, origin_width(ctx.origins), width.saturating_sub(fixed));
     let origin_header = if origin_w > 0 { format!("{ORIGIN_HEADER:<origin_w$}   ") } else { String::new() };
     lines.push(format!("{PAGE_INDENT}{}", title(heading)));
-    let purge_header = purge_w.map(|w| format!("   {PURGE_HEADER:<w$}")).unwrap_or_default();
+    let purge_header = purge_w
+        .filter(|_| range.start < ctx.purge_due.len())
+        .map(|w| format!("   {PURGE_HEADER:<w$}"))
+        .unwrap_or_default();
     lines.push(style(format!(
         "{}{:FIX_WIDTH$}  {:<name_w$}   {origin_header}{:<kernel_w$}   {:<DATE_WIDTH$}{purge_header}",
         " ".repeat(ITEM_PREFIX),
@@ -706,7 +710,7 @@ fn group_section(
             *cursor_line = lines.len();
         }
         let trashed = i < ctx.mode.trashed();
-        let fix = if trashed || group::is_auto(g) { "" } else { "fixo" };
+        let fix = if group::is_auto(g) { "" } else { "fixo" };
         let name = fit(group::description(g), name_w);
         let purge = match (ctx.purge_due.get(i), purge_w) {
             (Some(due), Some(w)) if due.expired => format!("   {}", style(format!("{:<w$}", due.label)).yellow()),
@@ -942,7 +946,7 @@ mod tests {
                 subvols: vec![format!("@_backup_{i}")],
                 bases: vec!["@".to_string()],
                 created: "2026-05-01 00:00:00".to_string(),
-                epoch: None,
+                backed_up: None,
             })
             .collect();
         let labels = HashMap::new();
@@ -966,7 +970,7 @@ mod tests {
             subvols: vec!["@_backup_x".to_string()],
             bases: vec!["@".to_string()],
             created: String::new(),
-            epoch: None,
+            backed_up: None,
         }];
         let mode = Mode::Delete { purge: false, trash_days: 15 };
         let mut ctx = DeleteContext { groups: &[], kernel_labels: &labels, origins: &HashMap::new(), orphans: &orphans, mode, purge_due: &[], recommended: None };
@@ -1097,6 +1101,7 @@ mod tests {
     /// 2 na lixeira, 2 órfãos, um não fixo e um fixo, com o recomendado marcado.
     fn space_screen(check: impl Fn(&DeleteContext<'_>, &[Row], &mut Selection)) {
         let mut groups: Vec<crate::group::Group> = (1..=4).map(trashed_group).collect();
+        groups[0].members[0].snapshot.userdata = Some(serde_json::json!({"snapgroup-auto": "0"}));
         groups[2].members[0].snapshot.userdata = Some(serde_json::json!({"snapgroup-auto": "1"}));
         groups[3].members[0].snapshot.userdata = Some(serde_json::json!({"snapgroup-auto": "0"}));
         let orphans: Vec<OrphanBackup> = (1..=2)
@@ -1105,9 +1110,11 @@ mod tests {
                 subvols: vec![format!("@_backup_{i}")],
                 bases: vec!["@".to_string()],
                 created: format!("2026-05-0{i} 00:00:00"),
-                epoch: None,
+                backed_up: None,
             })
             .collect();
+        let due = [("em ~3d", false), ("vencida", true)]
+            .map(|(label, expired)| super::PurgeDue { label: label.to_string(), expired });
         let plan = super::DeletePlan { groups: vec![0, 1, 2], orphans: vec![1] };
         let ctx = DeleteContext {
             groups: &groups,
@@ -1115,7 +1122,7 @@ mod tests {
             origins: &HashMap::new(),
             orphans: &orphans,
             mode: Mode::Space { trashed: 2 },
-            purge_due: &[],
+            purge_due: &due,
             recommended: Some(&plan),
         };
         let mut sel = Selection { groups: BTreeSet::new(), orphans: BTreeSet::new(), cursor: 0, offset: 0 };
@@ -1165,6 +1172,20 @@ mod tests {
             assert!(text.contains("não dá para desfazer") && text.contains("4 de 6 itens marcados pela recomendação"));
             assert!(text.contains("l lixeira") && text.contains("r recomendados"));
             assert!(super::summary_text(ctx, sel, &est).ends_with("agora · não dá para desfazer"));
+        });
+    }
+
+    #[test]
+    fn space_trash_tells_the_fixed_ones_and_the_days_left() {
+        space_screen(|ctx, rows, sel| {
+            let (lines, _) = super::list_lines(ctx, rows, sel, 80);
+            let lines: Vec<String> = lines.iter().map(|l| console::strip_ansi_codes(l).into_owned()).collect();
+            let line = |name: &str| lines.iter().find(|l| l.contains(name)).unwrap();
+            assert!(line("Checkpoint 1").contains("fixo") && line("Checkpoint 1").contains("em ~3d"));
+            assert!(line("Checkpoint 2").contains("vencida"));
+            assert!(!line("Checkpoint 3").contains("fixo"));
+            // A coluna Purga é só da lixeira.
+            assert_eq!(lines.iter().filter(|l| l.contains("Purga")).count(), 1);
         });
     }
 

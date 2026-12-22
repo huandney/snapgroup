@@ -10,7 +10,7 @@ use crate::ui::term::{
 use anyhow::{Context, Result};
 use console::{Key, Term, style};
 
-/// Não fixos que a recomendação deixa, os mais novos.
+/// Não fixos que a recomendação deixa, os mais novos de cada fila (save e pacman).
 pub(crate) const KEEP_NEWEST: usize = 5;
 /// Idade a partir da qual um backup órfão é recomendado.
 pub(crate) const ORPHAN_DAYS: i64 = 30;
@@ -21,7 +21,7 @@ const SIZE_COL: usize = 10;
 const TAG_COL: usize = 8;
 const DATE_COL: usize = 10;
 /// Abaixo disto a coluna de detalhe quebraria a linha.
-const DETAIL_MIN_WIDTH: usize = 66;
+const DETAIL_MIN_WIDTH: usize = 72;
 const TOP_ITEMS: usize = 5;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -56,6 +56,10 @@ pub(crate) struct Report {
     pub slices: Vec<Slice>,
     /// Lixeira, órfãos e não fixos que vale apagar, somados nessa ordem.
     pub recommended: Vec<Slice>,
+    /// Fixos entre os recomendados: só os que já estão na lixeira.
+    pub trashed_fixed: usize,
+    /// Boot por um snapshot: nada é recomendado daqui.
+    pub rescue: bool,
     pub items: Vec<Item>,
     /// Subvolumes já apagados que o btrfs ainda está limpando.
     pub dying: usize,
@@ -84,8 +88,21 @@ pub(crate) fn clear_reading() {
     }
 }
 
-pub(crate) fn print_unavailable(error: &anyhow::Error) {
+/// Sem a leitura do disco: o motivo e a recomendação, só com as contagens.
+pub(crate) fn print_unavailable(error: &anyhow::Error, report: &Report) {
     print_placeholder(&format!("divisão indisponível: {error:#}"));
+    for line in advice_lines(report, false, width()) {
+        println!("{line}");
+    }
+}
+
+/// Itens que não deu para ler: fora da divisão, da recomendação e da lista.
+pub(crate) fn print_skipped(names: &[String]) {
+    if names.is_empty() {
+        return;
+    }
+    let text = format!("{} de fora: {}", count_text(names.len(), "ilegível", "ilegíveis"), names.join(", "));
+    println!("\n{CONTENT_INDENT}{} {}", style("!").yellow().bold(), ellipsize(&text, width().saturating_sub(2)));
 }
 
 pub(crate) fn print_report(report: &Report) {
@@ -212,8 +229,8 @@ fn report_lines(report: &Report, width: usize) -> Vec<String> {
         let text = format!("o btrfs ainda está apagando {} subvolume(s): o espaço deles está em metadados", report.dying);
         out.push(format!("{CONTENT_INDENT}{}", style(ellipsize(&text, width)).dim()));
     }
-    if any_snapshot {
-        out.extend(recommended_lines(&report.recommended, width));
+    if any_snapshot || report.rescue {
+        out.extend(advice_lines(report, true, width));
     }
     out.extend(top_lines(&report.items, width));
     out
@@ -328,35 +345,58 @@ fn tag(kind: Kind) -> &'static str {
     }
 }
 
-/// O total e uma linha por tipo, com o motivo.
-fn recommended_lines(slices: &[Slice], width: usize) -> Vec<String> {
+/// O total e uma linha por tipo, com o motivo. `sized` = a leitura do disco deu
+/// certo; sem ela, só as contagens.
+fn advice_lines(report: &Report, sized: bool, width: usize) -> Vec<String> {
     let heading = title("▪ Recomendado");
-    let shown: Vec<&Slice> = slices.iter().filter(|s| s.count > 0).collect();
+    if report.rescue {
+        let mut out = vec![String::new(), format!("{PAGE_INDENT}{heading}  reinicie no sistema normal para limpar")];
+        out.extend(
+            ["O sistema foi iniciado por um snapshot, e daqui os checkpoints", "aparecem sem o /: apagar deixaria cada um pela metade."]
+                .map(|text| format!("{CONTENT_INDENT}{}", style(ellipsize(text, width)).dim())),
+        );
+        return out;
+    }
+    let shown: Vec<&Slice> = report.recommended.iter().filter(|s| s.count > 0).collect();
     if shown.is_empty() {
         let text = style("nada a apagar: o que resta é fixo ou recente").dim();
         return vec![String::new(), format!("{PAGE_INDENT}{heading}  {text}")];
     }
+    if !sized {
+        let mut out = vec![String::new(), format!("{PAGE_INDENT}{heading}  {}", style("sem os tamanhos").dim())];
+        out.extend(shown.iter().map(|s| {
+            let text = format!("{:<LABEL_COL$}{}", label(s.kind), reason(s, report.trashed_fixed));
+            format!("{CONTENT_INDENT}{} {}", paint("■", s.kind), ellipsize(&text, width.saturating_sub(2)))
+        }));
+        return out;
+    }
     let total: u64 = shown.iter().map(|s| s.bytes).sum();
+    let promise = if report.trashed_fixed == 0 { ", sem tocar nos fixos" } else { "" };
     let mut out = vec![
         String::new(),
-        format!("{PAGE_INDENT}{heading}  apagar libera {}{}", human_bytes(total), style(", sem tocar nos fixos").dim()),
+        format!("{PAGE_INDENT}{heading}  apagar libera {}{}", human_bytes(total), style(promise).dim()),
     ];
-    out.extend(shown.iter().map(|s| slice_line(s, reason(s), width)));
+    out.extend(shown.iter().map(|s| slice_line(s, reason(s, report.trashed_fixed), width)));
     out
 }
 
-fn reason(slice: &Slice) -> String {
+fn reason(slice: &Slice, trashed_fixed: usize) -> String {
     let n = slice.count;
     match slice.kind {
+        Kind::Trash if trashed_fixed > 0 => format!(
+            "{}, {}",
+            count_text(n, "já descartado", "já descartados"),
+            count_text(trashed_fixed, "fixo", "fixos")
+        ),
         Kind::Trash => count_text(n, "checkpoint já descartado", "checkpoints já descartados"),
         Kind::Orphan => format!("{n} com mais de {ORPHAN_DAYS} dias"),
-        _ => format!("{}; ficam os {KEEP_NEWEST} mais novos", count_text(n, "antigo", "antigos")),
+        _ => format!("{}; ficam {KEEP_NEWEST} saves e {KEEP_NEWEST} pacman", count_text(n, "antigo", "antigos")),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Item, Kind, Report, Slice, bar, report_lines};
+    use super::{Item, Kind, Report, Slice, advice_lines, bar, report_lines};
 
     const GIB: u64 = 1 << 30;
 
@@ -390,6 +430,8 @@ mod tests {
                 item(Kind::Fixed, "vazio", 0),
             ],
             recommended: vec![slice(Kind::Trash, 39, 9), slice(Kind::Orphan, 0, 0), slice(Kind::Auto, 84, 26)],
+            trashed_fixed: 0,
+            rescue: false,
             dying: 0,
         }
     }
@@ -400,11 +442,43 @@ mod tests {
 
     #[test]
     fn every_line_fits_the_terminal() {
-        for columns in [60, 80, 120] {
-            for line in plain(&full_report(), columns - 3) {
-                assert!(line.chars().count() <= columns, "{columns}: {line}");
+        let mut fixed = full_report();
+        fixed.trashed_fixed = 3;
+        let mut rescue = full_report();
+        rescue.rescue = true;
+        for columns in [60, 75, 80, 120] {
+            for report in [&full_report(), &fixed, &rescue] {
+                let unsized_lines = advice_lines(report, false, columns - 3);
+                let unsized_lines = unsized_lines.iter().map(|l| console::strip_ansi_codes(l).into_owned());
+                for line in plain(report, columns - 3).into_iter().chain(unsized_lines) {
+                    assert!(line.chars().count() <= columns, "{columns}: {line}");
+                }
             }
         }
+    }
+
+    #[test]
+    fn fixed_in_the_trash_are_counted_and_the_promise_leaves() {
+        let mut report = full_report();
+        report.trashed_fixed = 3;
+        let text = plain(&report, 77).join("\n");
+        assert!(text.contains("9 já descartados, 3 fixos") && !text.contains("sem tocar nos fixos"), "{text}");
+    }
+
+    #[test]
+    fn rescue_boot_recommends_nothing() {
+        let mut report = full_report();
+        report.rescue = true;
+        let text = plain(&report, 77).join("\n");
+        assert!(text.contains("reinicie no sistema normal") && !text.contains("apagar libera"), "{text}");
+    }
+
+    #[test]
+    fn without_the_disk_reading_the_reasons_stay_without_sizes() {
+        let lines = advice_lines(&full_report(), false, 77);
+        let text = console::strip_ansi_codes(&lines.join("\n")).into_owned();
+        assert!(text.contains("9 checkpoints já descartados") && text.contains("26 antigos"), "{text}");
+        assert!(!text.contains("GiB") && !text.contains("MiB"));
     }
 
     #[test]
@@ -419,7 +493,7 @@ mod tests {
         let mut report = full_report();
         let text = plain(&report, 77).join("\n");
         assert!(text.contains("▪ Recomendado  apagar libera 123.0 GiB, sem tocar nos fixos"), "{text}");
-        assert!(text.contains("9 checkpoints já descartados") && text.contains("26 antigos; ficam os 5 mais novos"));
+        assert!(text.contains("9 checkpoints já descartados") && text.contains("26 antigos; ficam 5 saves e 5 pacman"));
         assert!(!text.contains("com mais de 30 dias"));
         report.recommended.clear();
         assert!(plain(&report, 77).join("\n").contains("nada a apagar"));
@@ -441,6 +515,8 @@ mod tests {
             slices: vec![slice(Kind::System, 40, 0), slice(Kind::Trash, 0, 0), slice(Kind::Metadata, 2, 0)],
             items: Vec::new(),
             recommended: vec![slice(Kind::Trash, 0, 0)],
+            trashed_fixed: 0,
+            rescue: false,
             dying: 0,
         };
         let text = plain(&report, 77).join("\n");
