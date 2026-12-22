@@ -153,16 +153,23 @@ fn label_epoch(label: &str) -> Option<i64> {
     local_epoch(y, m, d, hh, mm, ss)
 }
 
+/// `YYYY-MM-DD`. Sem a conferência, `20-12-2026` viraria o ano 20, e o `mktime`
+/// aceitaria: um backup de ontem passaria por antigo.
 fn parse_date(date: &str) -> Option<(i64, i64, i64)> {
     let mut d = date.split('-').map(|v| v.parse::<i64>().ok());
     let parsed = (d.next()??, d.next()??, d.next()??);
-    d.next().is_none().then_some(parsed)
+    let (_, month, day) = parsed;
+    let four_digit_year = date.find('-') == Some(4) && date.as_bytes()[0].is_ascii_digit();
+    let valid = four_digit_year && (1..=12).contains(&month) && (1..=31).contains(&day);
+    (valid && d.next().is_none()).then_some(parsed)
 }
 
 fn parse_time(time: &str) -> Option<(i64, i64, i64)> {
     let mut t = time.split(':').map(|v| v.parse::<i64>().ok());
     let parsed = (t.next()??, t.next()??, t.next()??);
-    t.next().is_none().then_some(parsed)
+    let (hh, mm, ss) = parsed;
+    let valid = (0..24).contains(&hh) && (0..60).contains(&mm) && (0..=60).contains(&ss);
+    (valid && t.next().is_none()).then_some(parsed)
 }
 
 /// Hora local em epoch, pelo fuso do sistema (`mktime`).
@@ -386,6 +393,9 @@ mod tests {
         assert_eq!(label_epoch("x"), None);
         assert_eq!(label_epoch("2026-04-26_20:58"), None);
         assert_eq!(label_epoch("antes-do-update"), None);
+        for other_order in ["20-12-2026_10:00:00", "26-12-20_10:00:00", "2026-20-12_10:00:00", "2026-12-32_10:00:00", "2026-12-20_25:00:00", "+026-12-20_10:00:00"] {
+            assert_eq!(label_epoch(other_order), None, "{other_order}");
+        }
     }
 
     #[test]

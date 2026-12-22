@@ -15,7 +15,7 @@
 
 use anyhow::{Result, bail};
 use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::fs::{File, OpenOptions};
@@ -55,6 +55,7 @@ const FILE_EXTENT_INLINE: u8 = 0;
 const THREADS: usize = 32;
 const BATCH: usize = 32 * 1024;
 const ATTEMPTS: usize = 3;
+const MAX_AGE: Duration = Duration::from_secs(60);
 /// Mapas com chave de endereço ou índice: são milhões de consultas, e o hash
 /// padrão, feito para chave que vem de fora, custa mais que o resto da conta.
 type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<MixHasher>>;
@@ -120,6 +121,7 @@ pub struct SpaceMap {
     /// (conjunto como bitset sobre `root_index`, bytes de dados, bytes de metadados)
     usage: Vec<(Box<[u64]>, u64, u64)>,
     pub stats: ScanStats,
+    taken: Instant,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -129,6 +131,20 @@ pub struct Freed {
 }
 
 impl SpaceMap {
+    /// A leitura viu exatamente os subvolumes de `listed`. Um que ela não viu
+    /// contaria zero, e o que os outros dividem com ele pareceria livre.
+    pub fn matches(&self, listed: &BTreeSet<u64>) -> bool {
+        let seen: BTreeSet<u64> =
+            self.root_index.keys().copied().filter(|id| (FIRST_FREE..=LAST_FREE).contains(id)).collect();
+        seen == *listed
+    }
+
+    /// Os arquivos mudam sem mudar a lista de subvolumes: depois de um tempo,
+    /// só outra leitura vale.
+    pub fn is_recent(&self) -> bool {
+        self.taken.elapsed() < MAX_AGE
+    }
+
     /// Bytes que saem do disco se todos os `tree_ids` forem apagados. Ids
     /// desconhecidos são ignorados.
     pub fn freed(&self, tree_ids: &[u64]) -> Freed {
@@ -167,6 +183,7 @@ pub fn scan(device: &Path) -> Result<SpaceMap> {
 }
 
 fn scan_once(device: &Path) -> Result<SpaceMap> {
+    let taken = Instant::now();
     let disk = Disk::open(device)?;
     let roots = disk.fs_roots()?;
     let live: Vec<&Root> = roots.iter().filter(|r| r.refs > 0).collect();
@@ -238,6 +255,7 @@ fn scan_once(device: &Path) -> Result<SpaceMap> {
         root_index,
         words,
         usage,
+        taken,
         stats: ScanStats {
             subvolumes: live.len(),
             dead_subvolumes,
@@ -823,6 +841,13 @@ mod tests {
         let free_before = free();
         let device = crate::btrfs::fs_device(top.to_str().unwrap()).unwrap();
         let map = super::scan(Path::new(&device)).unwrap();
+        let listed = || crate::btrfs::all_subvolumes(&top).unwrap().into_iter().map(|(id, _)| id).collect();
+        assert!(map.is_recent() && map.matches(&listed()));
+        run(&["btrfs", "subvolume", "snapshot", "-r", "sp_live", "sp_novo"]);
+        assert!(!map.matches(&listed()), "checkpoint criado depois da leitura");
+        run(&["btrfs", "subvolume", "delete", "sp_novo"]);
+        run(&["btrfs", "subvolume", "sync", "."]);
+        assert!(map.matches(&listed()));
         let only_s1 = map.freed(&[s1]);
         let both = map.freed(&[s1, s2]);
         assert_eq!(only_s1.data, 8 << 20, "s1 sozinho libera só o \"a\" antigo");
