@@ -277,6 +277,12 @@ pub fn is_snap_pac(group: &Group, made: &HashMap<(String, u32), i64>) -> bool {
     })
 }
 
+/// O snap-pac marca assim as transações de `important_packages` e
+/// `important_commands`, e o Snapper as guarda por mais tempo.
+pub fn is_important(group: &Group) -> bool {
+    group.members.iter().any(|m| userdata_str(&m.snapshot, "important") == Some("yes"))
+}
+
 fn scan_all_groups() -> Result<Vec<Group>> {
     Ok(scan_all()?.0)
 }
