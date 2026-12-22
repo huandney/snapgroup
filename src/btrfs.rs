@@ -327,6 +327,30 @@ pub fn subvol_id(path: &Path) -> Result<u64> {
     Ok(args.treeid)
 }
 
+/// Id do filesystem btrfs que contém `path`. Os tree ids só valem dentro dele:
+/// dois discos têm os mesmos números.
+pub fn fs_id(path: &Path) -> Result<[u8; 16]> {
+    use std::os::fd::AsRawFd;
+    // struct btrfs_ioctl_fs_info_args: 1024 bytes, com o fsid depois de dois u64.
+    #[repr(C)]
+    struct FsInfoArgs {
+        max_id: u64,
+        num_devices: u64,
+        fsid: [u8; 16],
+        rest: [u8; 992],
+    }
+    // _IOR(0x94, 31, struct btrfs_ioctl_fs_info_args), 1024 bytes.
+    const BTRFS_IOC_FS_INFO: u64 = 0x8400_941F;
+    let file = fs::File::open(path).with_context(|| format!("abrir {}", path.display()))?;
+    let mut args = FsInfoArgs { max_id: 0, num_devices: 0, fsid: [0; 16], rest: [0; 992] };
+    // SAFETY: args tem o tamanho que o ioctl espera e vive durante a chamada.
+    let rc = unsafe { libc::ioctl(file.as_raw_fd(), BTRFS_IOC_FS_INFO as _, &mut args) };
+    if rc != 0 {
+        bail!("FS_INFO {}: {}", path.display(), std::io::Error::last_os_error());
+    }
+    Ok(args.fsid)
+}
+
 /// True se o path é um subvolume btrfs (não só diretório): a raiz de todo
 /// subvolume tem o inode 256, a mesma conferência do `btrfs`. Direto no kernel,
 /// sem um processo por consulta que pudesse falhar e passar por "não é".

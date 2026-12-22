@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Space
+- **Refine**: While btrfs is still freeing deleted snapshots, `snapg space` shows that space in its own row, "sendo liberado", with the number of subvolumes left, and says under the disk line how much free space there will be at the end. It used to be added to "metadados", so right after a big cleanup the space looked lost. The free space is also measured after the disk reading, not before it.
+- **Refine**: Enter in `snapg space` now asks right away whether to delete what is recommended, with the total and one row per kind, starting on "Não". It used to open the full list with everything already marked, and only then a review. "Ver a lista" opens that list with the recommendation marked, and `e` in the report opens it with nothing marked, to choose item by item.
+- **Feature**: `snapg space` lists and deletes the Snapper snapshots that snapgroup did not make, in "Outros do Snapper": each snap-pac pre/post pair as one item, and the loose ones, with their folder and date (`s` marks them all). They were only a total before, under "outros snapshots". A snapshot that is mounted, set for the next boot, or on another disk is left out. One that Snapper's own cleanup removes in the meantime does not stop the deletion.
+- **Feature**: The recommendation now includes what snap-pac left more than 30 days ago, when none of its hooks run anymore and `pacman.log` shows that it made them, and "não fixos" from `snapg save` older than 30 days, always keeping the newest one. Loose Snapper snapshots are never recommended. A line under it tells how many fixed checkpoints are older than 30 days and how much more they would free; they are never marked for you.
+- **Fix**: What fixed checkpoints share with Snapper's own snapshots now counts as "fixos", since it only leaves when the fixed ones do. It showed under the other snapshots, which looked much bigger than what deleting them would free.
+
 ## [0.17.0-beta] - 2026-12-22
 > Commits: `3713dd8`, `f8f54a2`, `9f7881c`, `150294a`, `0e1099c`, `579e412`, `47a68d6`
 

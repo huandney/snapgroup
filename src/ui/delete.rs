@@ -1,7 +1,7 @@
 //! Tela do `snapg delete`: checkpoints e backups órfãos numa lista só, com o
 //! espaço que a seleção libera no topo, recalculado a cada marcação. A lixeira
 //! (`snapg trash`) usa a mesma tela, só com checkpoints, e o `snapg space` a
-//! abre com a lixeira junto e a recomendação já marcada.
+//! abre com a lixeira junto, depois da confirmação direta dos recomendados.
 
 use crate::group::{self, Group, GroupId};
 use crate::orphan::OrphanBackup;
@@ -22,7 +22,7 @@ pub(crate) struct DeletePlan {
 }
 
 /// Espaço que a seleção libera, separado por tipo na ordem em que é somado:
-/// lixeira, backups, não fixos e fixos. Cada parte é o que ela acrescenta
+/// lixeira, backups, não fixos, os do Snapper e fixos. Cada parte é o que ela acrescenta
 /// às anteriores (o que dois tipos dividem conta uma vez, no primeiro).
 /// Backups saem na hora; checkpoints, no purge da lixeira (ou na hora com
 /// `--purge`).
@@ -31,7 +31,7 @@ pub(crate) enum Estimate {
     Unavailable(String),
     /// Partes em bytes de dados, os que voltam ao livre do `df`. `metadata` é o
     /// da seleção inteira: sai das árvores, mas fica reservado no btrfs.
-    Ready { trash: u64, orphans: u64, auto: u64, fixed: u64, metadata: u64, scanned: u64 },
+    Ready { trash: u64, orphans: u64, auto: u64, snapper: u64, fixed: u64, metadata: u64, scanned: u64 },
 }
 
 /// Rosa dos checkpoints fixos: longe do amarelo ("agora") e do azul-claro
@@ -39,6 +39,8 @@ pub(crate) enum Estimate {
 pub(crate) const FIXED_COLOR: u8 = 211;
 /// Verde-cinza do que já está na lixeira, no `space`.
 pub(crate) const TRASH_COLOR: u8 = 108;
+/// Lilás dos snapshots do Snapper que o snapgroup não fez, no `space`.
+pub(crate) const SNAPPER_COLOR: u8 = 140;
 
 /// Para onde a seleção vai, e com isso o título, o rodapé e o bloco de espaço.
 #[derive(Clone, Copy, PartialEq)]
@@ -51,17 +53,31 @@ pub(crate) enum Mode {
     /// Lixeira → Restaurar para o pool: nada sai, então sem bloco de espaço.
     TrashRestore,
     /// `snapg space` → Enter: tudo sai agora. Os primeiros `trashed` grupos do
-    /// contexto são os da lixeira.
-    Space { trashed: usize },
+    /// contexto são os da lixeira, e os últimos `snapper`, os do Snapper que o
+    /// snapgroup não fez.
+    Space { trashed: usize, snapper: usize },
 }
 
 impl Mode {
     /// Quantos dos primeiros grupos mostrar na seção da lixeira.
     fn trashed(self) -> usize {
         match self {
-            Mode::Space { trashed } => trashed,
+            Mode::Space { trashed, .. } => trashed,
             _ => 0,
         }
+    }
+
+    /// Os do Snapper, no fim dos `total` grupos.
+    fn snapper(self, total: usize) -> std::ops::Range<usize> {
+        match self {
+            Mode::Space { snapper, .. } => total - snapper..total,
+            _ => total..total,
+        }
+    }
+
+    /// Os checkpoints do snapgroup fora da lixeira.
+    fn live(self, total: usize) -> std::ops::Range<usize> {
+        self.trashed()..self.snapper(total).start
     }
 
     /// Os checkpoints marcados saem do disco ao confirmar.
@@ -95,7 +111,7 @@ pub(crate) struct DeleteContext<'a> {
     pub(crate) mode: Mode,
     /// Um por grupo da lixeira, na ordem de `groups`; vazio no `delete`.
     pub(crate) purge_due: &'a [PurgeDue],
-    /// O que abre marcado e a tecla `r` remarca. Só no `space`.
+    /// O que a confirmação direta apaga e a tecla `r` marca. Só no `space`.
     pub(crate) recommended: Option<&'a DeletePlan>,
 }
 
@@ -203,11 +219,140 @@ pub(crate) fn select_delete_plan(
         bail!("snapg delete precisa de um terminal (use -y para o checkpoint mais recente)");
     }
     let _alt = AltScreen::enter();
-    let rows = plan_rows(ctx);
+    pick_and_review(ctx, Selection { groups: BTreeSet::new(), orphans: BTreeSet::new(), cursor: 0, offset: 0 }, estimate)
+}
+
+/// `snapg space`: com `confirm`, pergunta direto pelos recomendados, e "Ver a
+/// lista" abre a lista com eles marcados. Sem, a lista abre vazia. Chamado só
+/// depois de uma tecla no relatório, então há um terminal.
+pub(crate) fn select_space_plan(
+    ctx: &DeleteContext<'_>,
+    confirm: bool,
+    estimate: &mut dyn FnMut(&BTreeSet<usize>, &BTreeSet<usize>) -> Estimate,
+) -> Result<Option<DeletePlan>> {
+    let _alt = AltScreen::enter();
     let mut sel = Selection { groups: BTreeSet::new(), orphans: BTreeSet::new(), cursor: 0, offset: 0 };
-    if let Some(plan) = ctx.recommended {
+    if let Some(plan) = ctx.recommended.filter(|_| confirm) {
         sel.mark(plan);
     }
+    // Vazia também quando outro processo apagou os recomendados no meio.
+    if sel.is_empty() {
+        return pick_and_review(ctx, sel, estimate);
+    }
+    match confirm_recommended(ctx, &sel, estimate)? {
+        Answer::Yes => Ok(ctx.recommended.cloned()),
+        Answer::No => Ok(None),
+        Answer::List => pick_and_review(ctx, sel, estimate),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Answer {
+    No,
+    Yes,
+    List,
+}
+
+const ANSWERS: [(Answer, &str); 3] = [(Answer::No, "Não"), (Answer::Yes, "Sim"), (Answer::List, "Ver a lista")];
+
+/// "Apagar de vez os 99 recomendados?", com o cursor em "Não". Redesenha quando
+/// a leitura do disco termina.
+fn confirm_recommended(
+    ctx: &DeleteContext<'_>,
+    sel: &Selection,
+    estimate: &mut dyn FnMut(&BTreeSet<usize>, &BTreeSet<usize>) -> Estimate,
+) -> Result<Answer> {
+    let term = Term::stdout();
+    let _input = InputMode::enter()?;
+    let _ = term.hide_cursor();
+    let mut at = 0;
+    let mut drawn: Option<(usize, bool, (u16, u16))> = None;
+    let answer = loop {
+        let est = estimate(&sel.groups, &sel.orphans);
+        let state = (at, matches!(est, Estimate::Pending), term.size());
+        if drawn != Some(state) {
+            let body: Vec<String> =
+                confirm_lines(ctx, sel, &est, at).into_iter().map(|line| format!("{line}\x1b[K")).collect();
+            term.write_str(&format!("\x1b[H{}\x1b[J", body.join("\n"))).context("desenhar a tela")?;
+            drawn = Some(state);
+        }
+        if !key_ready(150)? {
+            continue;
+        }
+        match term.read_key_raw().context("ler tecla")? {
+            Key::ArrowLeft | Key::ArrowUp => at = at.saturating_sub(1),
+            Key::ArrowRight | Key::ArrowDown => at = (at + 1).min(ANSWERS.len() - 1),
+            Key::Tab => at = (at + 1) % ANSWERS.len(),
+            Key::Enter => break ANSWERS[at].0,
+            Key::Escape | Key::CtrlC | Key::Char('q') => break Answer::No,
+            _ => {}
+        }
+    };
+    let _ = term.show_cursor();
+    Ok(answer)
+}
+
+fn confirm_lines(ctx: &DeleteContext<'_>, sel: &Selection, est: &Estimate, at: usize) -> Vec<String> {
+    let marked = sel.groups.len() + sel.orphans.len();
+    let what = if marked == 1 { "o item recomendado".to_string() } else { format!("os {marked} recomendados") };
+    let (freed, sizes) = match est {
+        Estimate::Pending => ("calculando o espaço…".to_string(), None),
+        Estimate::Unavailable(_) => ("espaço indisponível".to_string(), None),
+        Estimate::Ready { trash, orphans, auto, fixed, snapper, .. } => (
+            format!("libera {}", human_bytes(trash + orphans + auto + fixed + snapper)),
+            Some([*trash, *orphans, *auto, *snapper]),
+        ),
+    };
+    let trashed = ctx.mode.trashed();
+    let in_trash = sel.groups.iter().filter(|&&i| i < trashed).count();
+    let foreign = ctx.mode.snapper(ctx.groups.len());
+    let snapper = sel.groups.iter().filter(|i| foreign.contains(i)).count();
+    let fixed = sel.groups.iter().filter(|&&i| i < trashed && !group::is_auto(&ctx.groups[i])).count();
+    let fixed = match fixed {
+        0 => String::new(),
+        1 => ", 1 fixo".to_string(),
+        n => format!(", {n} fixos"),
+    };
+    let kinds = [
+        (Paint::Trash, "lixeira", in_trash, fixed),
+        (Paint::Now, "backups órfãos", sel.orphans.len(), String::new()),
+        (Paint::Purge, "não fixos", sel.groups.len() - in_trash - snapper, String::new()),
+        (Paint::Snapper, "outros do Snapper", snapper, String::new()),
+    ];
+    let mut out = vec![
+        format!("{PAGE_INDENT}{} {}", style("SnapGroup").color256(214).bold(), style(DISPLAY_VERSION).dim()),
+        format!("{PAGE_INDENT}{} {}", title("▪"), title(ctx.mode.title())),
+        String::new(),
+        format!("{CONTENT_INDENT}{}  {freed}", style(format!("Apagar de vez {what}?")).bold()),
+        format!("{CONTENT_INDENT}{}", style("sem lixeira, não dá para desfazer").red()),
+        String::new(),
+    ];
+    for (i, (kind, name, count, note)) in kinds.into_iter().enumerate().filter(|(_, (_, _, count, _))| *count > 0) {
+        let size = sizes.map_or(String::new(), |sizes| human_bytes(sizes[i]));
+        out.push(format!(
+            "{CONTENT_INDENT}{} {name:<20}{size:>10}   {}",
+            paint("■".to_string(), kind),
+            style(format!("{}{note}", items_text(count))).dim()
+        ));
+    }
+    out.push(String::new());
+    let answers: Vec<String> = ANSWERS
+        .iter()
+        .enumerate()
+        .map(|(i, (_, text))| if i == at { style(format!("> {text}")).bold().to_string() } else { format!("  {text}") })
+        .collect();
+    out.push(format!("{CONTENT_INDENT}{}", answers.join("    ")));
+    out.push(String::new());
+    out.push(format!("{CONTENT_INDENT}{}", style("←/→ escolhe · enter confirma · esc sai").dim()));
+    out
+}
+
+fn pick_and_review(
+    ctx: &DeleteContext<'_>,
+    mut sel: Selection,
+    estimate: &mut dyn FnMut(&BTreeSet<usize>, &BTreeSet<usize>) -> Estimate,
+) -> Result<Option<DeletePlan>> {
+    let rows = plan_rows(ctx);
     let prompt = |sel: &Selection| match ctx.mode {
         Mode::Space { .. } => format!("Apagar {}?", items_text(sel.groups.len() + sel.orphans.len())),
         _ => "Apagar?".to_string(),
@@ -296,16 +441,17 @@ fn pick(
             Key::Char('o') => toggle_all(&mut sel.orphans, 0..ctx.orphans.len()),
             Key::Char('n') => toggle_all(
                 &mut sel.groups,
-                (ctx.mode.trashed()..ctx.groups.len()).filter(|&i| group::is_auto(&ctx.groups[i])),
+                ctx.mode.live(ctx.groups.len()).filter(|&i| group::is_auto(&ctx.groups[i])),
             ),
             Key::Char('f') => toggle_all(
                 &mut sel.groups,
-                (ctx.mode.trashed()..ctx.groups.len()).filter(|&i| !group::is_auto(&ctx.groups[i])),
+                ctx.mode.live(ctx.groups.len()).filter(|&i| !group::is_auto(&ctx.groups[i])),
             ),
             Key::Char('v') if ctx.mode.trashed() == 0 => toggle_all(
                 &mut sel.groups,
                 (0..ctx.purge_due.len()).filter(|&i| ctx.purge_due[i].expired),
             ),
+            Key::Char('s') => toggle_all(&mut sel.groups, ctx.mode.snapper(ctx.groups.len())),
             Key::Char('l') => toggle_all(&mut sel.groups, 0..ctx.mode.trashed()),
             Key::Char('r') => {
                 if let Some(plan) = ctx.recommended {
@@ -384,14 +530,16 @@ fn render(
     }
 
     out.push(String::new());
-    let mut keys = vec!["espaço marca"];
+    // No `space` são mais tipos: "espaço marca" desce para a segunda linha.
+    let space = matches!(ctx.mode, Mode::Space { .. });
+    let mut keys = if space { Vec::new() } else { vec!["espaço marca"] };
     if ctx.recommended.is_some() {
         keys.push("r recomendados");
     }
     if ctx.mode.trashed() > 0 {
         keys.push("l lixeira");
     }
-    let live = &ctx.groups[ctx.mode.trashed()..];
+    let live = &ctx.groups[ctx.mode.live(ctx.groups.len())];
     if !ctx.orphans.is_empty() {
         keys.push("o órfãos");
     }
@@ -405,9 +553,12 @@ fn render(
     if ctx.mode.trashed() == 0 && ctx.purge_due.iter().any(|due| due.expired) {
         keys.push("v vencidos");
     }
-    if matches!(ctx.mode, Mode::Space { .. }) {
+    if !ctx.mode.snapper(ctx.groups.len()).is_empty() {
+        keys.push("s Snapper");
+    }
+    if space {
         out.push(format!("{CONTENT_INDENT}{}", style(keys.join(" · ")).dim()));
-        keys.clear();
+        keys = vec!["espaço marca"];
     }
     keys.push("t tudo");
     keys.push(match ctx.mode {
@@ -450,13 +601,19 @@ fn space_block(ctx: &DeleteContext<'_>, sel: &Selection, est: &Estimate, width: 
             style("░".repeat(cells)).dim().to_string(),
             style(format!("espaço indisponível: {reason}")).dim().to_string(),
         ),
-        Estimate::Ready { trash, orphans, auto, fixed, scanned, .. } if matches!(ctx.mode, Mode::Space { .. }) => (
+        Estimate::Ready { trash, orphans, auto, fixed, snapper, scanned, .. } if matches!(ctx.mode, Mode::Space { .. }) => (
             space_bar(
-                &[(*trash, Paint::Trash), (*orphans, Paint::Now), (*auto, Paint::Purge), (*fixed, Paint::Fixed)],
+                &[
+                    (*trash, Paint::Trash),
+                    (*orphans, Paint::Now),
+                    (*auto, Paint::Purge),
+                    (*snapper, Paint::Snapper),
+                    (*fixed, Paint::Fixed),
+                ],
                 *scanned,
                 cells,
             ),
-            space_freed_text(sel, *trash, *orphans, *auto, *fixed),
+            space_freed_text(sel, [*trash, *orphans, *auto, *snapper, *fixed], width.saturating_sub(CONTENT_INDENT.len())),
         ),
         Estimate::Ready { orphans, auto, fixed, metadata, scanned, .. } => (
             space_bar(&[(*orphans, Paint::Now), (*auto, Paint::Purge), (*fixed, Paint::Fixed)], *scanned, cells),
@@ -485,6 +642,7 @@ enum Paint {
     Now,
     Purge,
     Fixed,
+    Snapper,
 }
 
 fn paint(text: String, paint: Paint) -> String {
@@ -493,6 +651,7 @@ fn paint(text: String, paint: Paint) -> String {
         Paint::Now => style(text).yellow().to_string(),
         Paint::Purge => style(text).cyan().to_string(),
         Paint::Fixed => style(text).color256(FIXED_COLOR).to_string(),
+        Paint::Snapper => style(text).color256(SNAPPER_COLOR).to_string(),
     }
 }
 
@@ -540,30 +699,43 @@ fn freed_text(ctx: &DeleteContext<'_>, sel: &Selection, orphans: u64, auto: u64,
 }
 
 /// "libera 142.5 GiB: 38.6 lixeira, 19.8 órfãos, 84.1 não fixos". Sem repetir
-/// "GiB", os quatro tipos juntos cabem em 80 colunas.
-fn space_freed_text(sel: &Selection, trash: u64, orphans: u64, auto: u64, fixed: u64) -> String {
+/// "GiB" para caber; com os cinco tipos em 80 colunas, saem as casas decimais.
+fn space_freed_text(sel: &Selection, bytes: [u64; 5], width: usize) -> String {
     if sel.is_empty() {
         return style("marque itens para ver quanto espaço sai").dim().to_string();
     }
-    let parts: Vec<String> = [
-        (trash, "lixeira", Paint::Trash),
-        (orphans, "órfãos", Paint::Now),
-        (auto, "não fixos", Paint::Purge),
-        (fixed, "fixos", Paint::Fixed),
-    ]
-    .into_iter()
-    .filter(|(bytes, ..)| *bytes > 0)
-    .map(|(bytes, name, kind)| {
-        let (number, unit) = human_bytes_parts(bytes);
-        let number = if unit == "GiB" { number } else { format!("{number} {unit}") };
-        paint(format!("{number} {name}"), kind)
-    })
-    .collect();
-    let total = format!("{} {}", style("libera").dim(), human_bytes(trash + orphans + auto + fixed));
-    if parts.is_empty() {
-        return total;
-    }
-    format!("{total}{}{}", style(": ").dim(), parts.join(&style(", ").dim().to_string()))
+    const NAMES: [(&str, Paint); 5] = [
+        ("lixeira", Paint::Trash),
+        ("órfãos", Paint::Now),
+        ("não fixos", Paint::Purge),
+        ("Snapper", Paint::Snapper),
+        ("fixos", Paint::Fixed),
+    ];
+    let total = format!("{} {}", style("libera").dim(), human_bytes(bytes.iter().sum()));
+    let text = |decimals: bool| {
+        let parts: Vec<String> = bytes
+            .into_iter()
+            .zip(NAMES)
+            .filter(|(bytes, _)| *bytes > 0)
+            .map(|(bytes, (name, kind))| {
+                let (number, unit) = human_bytes_parts(bytes);
+                let number = match unit {
+                    "GiB" if decimals => number,
+                    "GiB" => format!("{:.0}", bytes as f64 / (1u64 << 30) as f64),
+                    _ => format!("{number} {unit}"),
+                };
+                paint(format!("{number} {name}"), kind)
+            })
+            .collect();
+        if parts.is_empty() {
+            return total.clone();
+        }
+        format!("{total}{}{}", style(": ").dim(), parts.join(&style(", ").dim().to_string()))
+    };
+    let exact = text(true);
+    let fits = |text: &String| console::measure_text_width(text) <= width;
+    // Nem sem as casas: só o total, e a barra mostra as partes.
+    [exact, text(false)].into_iter().find(fits).unwrap_or(total)
 }
 
 /// Barra na escala de tudo que o disco guarda (dados + metadados lidos), uma
@@ -623,7 +795,8 @@ fn list_lines(ctx: &DeleteContext<'_>, rows: &[Row], sel: &Selection, width: usi
     let mut lines = Vec::new();
     let mut cursor_line = 0;
     let trashed = ctx.mode.trashed();
-    let checkpoints = trashed..ctx.groups.len();
+    let checkpoints = ctx.mode.live(ctx.groups.len());
+    let snapper = ctx.mode.snapper(ctx.groups.len());
     let space = matches!(ctx.mode, Mode::Space { .. });
     if trashed > 0 {
         group_section(ctx, rows, sel, width, "▪ Lixeira", 0..trashed, &mut lines, &mut cursor_line);
@@ -638,6 +811,10 @@ fn list_lines(ctx: &DeleteContext<'_>, rows: &[Row], sel: &Selection, width: usi
     if space && !checkpoints.is_empty() {
         separate(&mut lines);
         group_section(ctx, rows, sel, width, "▪ Checkpoints", checkpoints, &mut lines, &mut cursor_line);
+    }
+    if !snapper.is_empty() {
+        separate(&mut lines);
+        group_section(ctx, rows, sel, width, "▪ Outros do Snapper", snapper, &mut lines, &mut cursor_line);
     }
     (lines, cursor_line)
 }
@@ -710,7 +887,8 @@ fn group_section(
             *cursor_line = lines.len();
         }
         let trashed = i < ctx.mode.trashed();
-        let fix = if group::is_auto(g) { "" } else { "fixo" };
+        let foreign = ctx.mode.snapper(ctx.groups.len()).contains(&i);
+        let fix = if foreign || group::is_auto(g) { "" } else { "fixo" };
         let name = fit(group::description(g), name_w);
         let purge = match (ctx.purge_due.get(i), purge_w) {
             (Some(due), Some(w)) if due.expired => format!("   {}", style(format!("{:<w$}", due.label)).yellow()),
@@ -725,6 +903,7 @@ fn group_section(
         );
         let kind = match fix {
             _ if trashed => Paint::Trash,
+            _ if foreign => Paint::Snapper,
             "" => Paint::Purge,
             _ => Paint::Fixed,
         };
@@ -819,6 +998,14 @@ fn review(ctx: &DeleteContext<'_>, sel: &Selection) -> Vec<ReviewCard> {
         let g = &ctx.groups[i];
         let dest = if i < ctx.mode.trashed() { "da lixeira, apagado de vez" } else { dest };
         let name = group::description(g).trim();
+        if ctx.mode.snapper(ctx.groups.len()).contains(&i) {
+            let numbers: Vec<String> = g.members.iter().map(|m| format!("#{}", m.snapshot.number)).collect();
+            cards.push(ReviewCard {
+                title: name.to_string(),
+                detail: format!("{}  ·  Snapper {}  ·  → {dest}", short_datetime(group::date(g)), numbers.join(" e ")),
+            });
+            continue;
+        }
         cards.push(ReviewCard {
             title: if name.is_empty() { format!("#{}", g.id) } else { name.to_string() },
             detail: format!(
@@ -842,8 +1029,8 @@ fn review(ctx: &DeleteContext<'_>, sel: &Selection) -> Vec<ReviewCard> {
 fn summary_text(ctx: &DeleteContext<'_>, sel: &Selection, est: &Estimate) -> String {
     let mut parts = Vec::new();
     if matches!(ctx.mode, Mode::Space { .. }) {
-        if let Estimate::Ready { trash, orphans, auto, fixed, .. } = est {
-            parts.push(format!("libera {} agora", human_bytes(trash + orphans + auto + fixed)));
+        if let Estimate::Ready { trash, orphans, auto, fixed, snapper, .. } = est {
+            parts.push(format!("libera {} agora", human_bytes(trash + orphans + auto + fixed + snapper)));
         }
         parts.push("não dá para desfazer".to_string());
         return parts.join(" · ");
@@ -1100,7 +1287,7 @@ mod tests {
 
     /// 2 na lixeira, 2 órfãos, um não fixo e um fixo, com o recomendado marcado.
     fn space_screen(check: impl Fn(&DeleteContext<'_>, &[Row], &mut Selection)) {
-        let mut groups: Vec<crate::group::Group> = (1..=4).map(trashed_group).collect();
+        let mut groups: Vec<crate::group::Group> = (1..=5).map(trashed_group).collect();
         groups[0].members[0].snapshot.userdata = Some(serde_json::json!({"snapgroup-auto": "0"}));
         groups[2].members[0].snapshot.userdata = Some(serde_json::json!({"snapgroup-auto": "1"}));
         groups[3].members[0].snapshot.userdata = Some(serde_json::json!({"snapgroup-auto": "0"}));
@@ -1115,13 +1302,13 @@ mod tests {
             .collect();
         let due = [("em ~3d", false), ("vencida", true)]
             .map(|(label, expired)| super::PurgeDue { label: label.to_string(), expired });
-        let plan = super::DeletePlan { groups: vec![0, 1, 2], orphans: vec![1] };
+        let plan = super::DeletePlan { groups: vec![0, 1, 2, 4], orphans: vec![1] };
         let ctx = DeleteContext {
             groups: &groups,
             kernel_labels: &HashMap::new(),
             origins: &HashMap::new(),
             orphans: &orphans,
-            mode: Mode::Space { trashed: 2 },
+            mode: Mode::Space { trashed: 2, snapper: 1 },
             purge_due: &due,
             recommended: Some(&plan),
         };
@@ -1133,7 +1320,7 @@ mod tests {
     #[test]
     fn space_cursor_walks_the_lines_in_the_order_they_show() {
         space_screen(|ctx, rows, sel| {
-            assert_eq!(rows.len(), 6);
+            assert_eq!(rows.len(), 7);
             let mut last = 0;
             for cursor in 0..rows.len() {
                 sel.cursor = cursor;
@@ -1156,10 +1343,11 @@ mod tests {
         space_screen(|ctx, rows, sel| {
             let gib = 1u64 << 30;
             let est = Estimate::Ready {
-                trash: 138 * gib,
-                orphans: 121 * gib,
-                auto: 196 * gib,
-                fixed: 108 * gib,
+                trash: 81 * gib,
+                orphans: 21 * gib,
+                auto: 96 * gib,
+                fixed: 88 * gib,
+                snapper: 38 * gib,
                 metadata: 5 * gib,
                 scanned: 900 * gib,
             };
@@ -1169,8 +1357,8 @@ mod tests {
             for line in text.lines() {
                 assert!(line.chars().count() <= 80, "{line}");
             }
-            assert!(text.contains("não dá para desfazer") && text.contains("4 de 6 itens marcados pela recomendação"));
-            assert!(text.contains("l lixeira") && text.contains("r recomendados"));
+            assert!(text.contains("não dá para desfazer") && text.contains("5 de 7 itens marcados pela recomendação"));
+            assert!(text.contains("l lixeira") && text.contains("s Snapper") && text.contains("38 Snapper") && text.contains("r recomendados"));
             assert!(super::summary_text(ctx, sel, &est).ends_with("agora · não dá para desfazer"));
         });
     }
@@ -1183,9 +1371,30 @@ mod tests {
             let line = |name: &str| lines.iter().find(|l| l.contains(name)).unwrap();
             assert!(line("Checkpoint 1").contains("fixo") && line("Checkpoint 1").contains("em ~3d"));
             assert!(line("Checkpoint 2").contains("vencida"));
-            assert!(!line("Checkpoint 3").contains("fixo"));
+            assert!(!line("Checkpoint 3").contains("fixo") && !line("Checkpoint 5").contains("fixo"));
             // A coluna Purga é só da lixeira.
             assert_eq!(lines.iter().filter(|l| l.contains("Purga")).count(), 1);
+        });
+    }
+
+    #[test]
+    fn direct_confirmation_starts_on_no_and_counts_what_leaves() {
+        space_screen(|ctx, _, sel| {
+            let gib = 1u64 << 30;
+            let est =
+                Estimate::Ready { trash: 81 * gib, orphans: 17 * gib, auto: 22 * gib, fixed: 0, snapper: 5 * gib, metadata: 0, scanned: 900 * gib };
+            let plain = |est: &Estimate, at| {
+                console::strip_ansi_codes(&super::confirm_lines(ctx, sel, est, at).join("\n")).into_owned()
+            };
+            assert_eq!(super::ANSWERS[0].0, super::Answer::No);
+            let text = plain(&est, 0);
+            assert!(text.contains("Apagar de vez os 5 recomendados?  libera 125.0 GiB"), "{text}");
+            assert!(text.contains("> Não      Sim") && text.contains("não dá para desfazer"), "{text}");
+            assert!(text.contains("81.0 GiB   2 itens, 1 fixo") && text.contains("22.0 GiB   1 item"), "{text}");
+            assert!(text.contains("outros do Snapper      5.0 GiB   1 item"), "{text}");
+            assert!(text.lines().all(|l| l.chars().count() <= 60), "{text}");
+            let text = plain(&Estimate::Pending, 1);
+            assert!(text.contains("calculando") && text.contains("> Sim") && !text.contains("GiB"), "{text}");
         });
     }
 
@@ -1193,7 +1402,7 @@ mod tests {
     fn space_review_lists_every_marked_item_and_nothing_else() {
         space_screen(|ctx, _, sel| {
             let titles: Vec<String> = super::review(ctx, sel).into_iter().map(|c| c.title).collect();
-            assert_eq!(titles.len(), 4);
+            assert_eq!(titles.len(), 5);
             assert!(titles.iter().all(|t| !t.contains("Checkpoint 4") && !t.contains("2026-05-01")));
         });
     }
