@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Space
+- **Refine**: While btrfs is still freeing deleted snapshots, `snapg space` shows that space in its own row, "sendo liberado", with the number of subvolumes left, and says under the disk line how much free space there will be at the end. It used to be added to "metadados", so right after a big cleanup the space looked lost. The free space is also measured after the disk reading, not before it.
+
 ## [0.17.0-beta] - 2026-12-22
 > Commits: `3713dd8`, `f8f54a2`, `9f7881c`, `150294a`, `0e1099c`, `579e412`, `47a68d6`
 

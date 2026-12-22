@@ -43,6 +43,7 @@ const FIRST_FREE: u64 = 256;
 const LAST_FREE: u64 = -256i64 as u64;
 const DATA_RELOC_TREE: u64 = -9i64 as u64;
 
+const BLOCK_GROUP_DATA: u64 = 1;
 const BLOCK_GROUP_METADATA: u64 = 1 << 2;
 const BLOCK_GROUP_DUP: u64 = 1 << 5;
 /// RAID0/1/10/5/6/1C3/1C4: mais de um disco ou stripes; fora do escopo.
@@ -107,6 +108,8 @@ pub struct ScanStats {
     pub sets: usize,
     pub data_bytes: u64,
     pub metadata_bytes: u64,
+    /// O que o btrfs separou para metadados e sistema, usado ou não.
+    pub reserved_bytes: u64,
     pub attempts: usize,
     pub elapsed: Duration,
     /// Parte do tempo gasta lendo e conferindo blocos (o resto é a conta).
@@ -264,6 +267,7 @@ fn scan_once(device: &Path) -> Result<SpaceMap> {
             sets: ids.len(),
             data_bytes,
             metadata_bytes,
+            reserved_bytes: disk.reserved_bytes(),
             attempts: 0,
             elapsed: Duration::ZERO,
             reading,
@@ -490,6 +494,15 @@ impl Disk {
             .iter()
             .any(|c| c.flags & BLOCK_GROUP_METADATA != 0 && c.flags & BLOCK_GROUP_DUP != 0);
         if dup { 2 } else { 1 }
+    }
+
+    /// Bytes no disco dos chunks sem dados, com a cópia do DUP.
+    fn reserved_bytes(&self) -> u64 {
+        self.chunks
+            .iter()
+            .filter(|c| c.flags & BLOCK_GROUP_DATA == 0)
+            .map(|c| if c.flags & BLOCK_GROUP_DUP != 0 { c.length * 2 } else { c.length })
+            .sum()
     }
 
     fn physical(&self, logical: u64) -> Result<u64> {
@@ -858,8 +871,29 @@ mod tests {
         let after_s1 = data_used();
         assert_eq!(before - after_s1, only_s1.data);
         assert_eq!(free() - free_before, only_s1.data, "o livre sobe só a parte de dados");
+        // Um arquivo aberto segura a limpeza: apagado, mas o espaço não voltou.
+        // O que sobra fora dos dados vivos e dos metadados é o que falta voltar.
+        let pending = || {
+            run(&["btrfs", "filesystem", "sync", "."]);
+            let map = super::scan(Path::new(&device)).unwrap();
+            let c_path = std::ffi::CString::new(top.to_str().unwrap()).unwrap();
+            let mut st = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+            // SAFETY: caminho C válido; statvfs preenche a struct quando devolve 0.
+            assert_eq!(unsafe { libc::statvfs(c_path.as_ptr(), st.as_mut_ptr()) }, 0);
+            let st = unsafe { st.assume_init() };
+            let used = (st.f_blocks - st.f_bavail) * st.f_frsize;
+            (map.stats.dead_subvolumes, used as i64 - (map.stats.data_bytes + map.stats.reserved_bytes) as i64)
+        };
+        let (dead, idle) = pending();
+        assert_eq!(dead, 0);
+        let held = std::fs::File::open(top.join("sp_s2/b")).unwrap();
         run(&["btrfs", "subvolume", "delete", "sp_s2"]);
+        let (dead, waiting) = pending();
+        assert_eq!((dead, waiting - idle), (1, 4 << 20), "repouso: {idle}");
+        assert!(idle.abs() < 2 << 20, "em repouso nada falta voltar: {idle}");
+        drop(held);
         run(&["btrfs", "subvolume", "sync", "."]);
+        assert_eq!(pending(), (0, idle));
         assert_eq!(before - data_used(), both.data);
         assert_eq!(free() - free_before, both.data);
 

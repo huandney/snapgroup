@@ -33,6 +33,8 @@ pub(crate) enum Kind {
     Fixed,
     Other,
     Metadata,
+    /// De subvolumes já apagados, que o btrfs devolve aos poucos.
+    Freeing,
 }
 
 /// Uma fatia do disco. `bytes` conta só o que as fatias anteriores ainda não
@@ -53,6 +55,7 @@ pub(crate) struct Item {
 
 pub(crate) struct Report {
     pub total: u64,
+    pub free: u64,
     pub slices: Vec<Slice>,
     /// Lixeira, órfãos e não fixos que vale apagar, somados nessa ordem.
     pub recommended: Vec<Slice>,
@@ -61,8 +64,6 @@ pub(crate) struct Report {
     /// Boot por um snapshot: nada é recomendado daqui.
     pub rescue: bool,
     pub items: Vec<Item>,
-    /// Subvolumes já apagados que o btrfs ainda está limpando.
-    pub dying: usize,
 }
 
 pub(crate) fn print_disk(total: u64, free: u64) {
@@ -207,7 +208,9 @@ fn disk_line(total: u64, free: u64) -> String {
 }
 
 fn report_lines(report: &Report, width: usize) -> Vec<String> {
-    let mut out = vec![format!("{CONTENT_INDENT}{}", bar(&report.slices, report.total, bar_cells(width))), String::new()];
+    let mut out: Vec<String> = freeing_line(report).into_iter().collect();
+    out.push(format!("{CONTENT_INDENT}{}", bar(&report.slices, report.total, bar_cells(width))));
+    out.push(String::new());
     let shown = report.slices.iter().filter(|s| s.bytes > 0 || s.count > 0);
     out.extend(shown.map(|s| slice_line(s, detail(s), width)));
 
@@ -225,10 +228,6 @@ fn report_lines(report: &Report, width: usize) -> Vec<String> {
         out.push(String::new());
         out.push(format!("{CONTENT_INDENT}{}", style("nenhum espaço preso em snapshots").dim()));
     }
-    if report.dying > 0 {
-        let text = format!("o btrfs ainda está apagando {} subvolume(s): o espaço deles está em metadados", report.dying);
-        out.push(format!("{CONTENT_INDENT}{}", style(ellipsize(&text, width)).dim()));
-    }
     if any_snapshot || report.rescue {
         out.extend(advice_lines(report, true, width));
     }
@@ -236,8 +235,22 @@ fn report_lines(report: &Report, width: usize) -> Vec<String> {
     out
 }
 
+/// Quanto ainda volta e onde o espaço livre vai parar.
+fn freeing_line(report: &Report) -> Option<String> {
+    let bytes = report.slices.iter().find(|s| s.kind == Kind::Freeing)?.bytes;
+    // Menos de 1 MiB apareceria como "0 MiB".
+    if bytes < 1 << 20 {
+        return None;
+    }
+    Some(format!(
+        "{CONTENT_INDENT}{} {}",
+        paint(&format!("{} sendo liberados", human_bytes(bytes)), Kind::Freeing),
+        style(format!("· vai a {} livres", human_bytes(report.free + bytes))).dim()
+    ))
+}
+
 fn is_snapshot(kind: Kind) -> bool {
-    !matches!(kind, Kind::System | Kind::Metadata)
+    !matches!(kind, Kind::System | Kind::Metadata | Kind::Freeing)
 }
 
 /// Barra do disco inteiro. Cada fatia vai até a soma acumulada arredondada,
@@ -266,7 +279,8 @@ fn slice_line(slice: &Slice, detail: String, width: usize) -> String {
     if detail.is_empty() || width < DETAIL_MIN_WIDTH {
         return base;
     }
-    format!("{base}   {}", style(detail).dim())
+    let room = width.saturating_sub(2 + LABEL_COL + SIZE_COL + 3);
+    format!("{base}   {}", style(ellipsize(&detail, room)).dim())
 }
 
 fn label(kind: Kind) -> &'static str {
@@ -278,6 +292,7 @@ fn label(kind: Kind) -> &'static str {
         Kind::Fixed => "fixos",
         Kind::Other => "outros snapshots",
         Kind::Metadata => "metadados",
+        Kind::Freeing => "sendo liberado",
     }
 }
 
@@ -291,6 +306,7 @@ fn detail(slice: &Slice) -> String {
         Kind::Orphan => format!("{n} restores antigos"),
         Kind::Other => format!("{n} do Snapper, snap-pac ou Regret"),
         Kind::Metadata => "reservados pelo btrfs".to_string(),
+        Kind::Freeing => format!("{}, o btrfs termina sozinho", count_text(n, "subvolume", "subvolumes")),
     }
 }
 
@@ -304,6 +320,7 @@ fn paint(text: &str, kind: Kind) -> String {
         Kind::Fixed => style(text).color256(crate::ui::delete::FIXED_COLOR).to_string(),
         Kind::Other => style(text).color256(140).to_string(),
         Kind::Metadata => style(text).dim().to_string(),
+        Kind::Freeing => style(text).green().to_string(),
     }
 }
 
@@ -411,6 +428,7 @@ mod tests {
     fn full_report() -> Report {
         Report {
             total: 478 * GIB,
+            free: 6 * GIB,
             slices: vec![
                 slice(Kind::System, 181, 0),
                 slice(Kind::Trash, 39, 9),
@@ -432,7 +450,6 @@ mod tests {
             recommended: vec![slice(Kind::Trash, 39, 9), slice(Kind::Orphan, 0, 0), slice(Kind::Auto, 84, 26)],
             trashed_fixed: 0,
             rescue: false,
-            dying: 0,
         }
     }
 
@@ -446,8 +463,10 @@ mod tests {
         fixed.trashed_fixed = 3;
         let mut rescue = full_report();
         rescue.rescue = true;
+        let mut freeing = full_report();
+        freeing.slices.push(slice(Kind::Freeing, 199, 1253));
         for columns in [60, 75, 80, 120] {
-            for report in [&full_report(), &fixed, &rescue] {
+            for report in [&full_report(), &fixed, &rescue, &freeing] {
                 let unsized_lines = advice_lines(report, false, columns - 3);
                 let unsized_lines = unsized_lines.iter().map(|l| console::strip_ansi_codes(l).into_owned());
                 for line in plain(report, columns - 3).into_iter().chain(unsized_lines) {
@@ -482,6 +501,21 @@ mod tests {
     }
 
     #[test]
+    fn space_being_freed_has_its_own_row_and_the_final_total() {
+        let mut report = full_report();
+        assert!(!plain(&report, 77).join("\n").contains("liberado"));
+        report.slices.push(slice(Kind::Freeing, 99, 253));
+        let lines = plain(&report, 77);
+        assert_eq!(lines[0].trim(), "99.0 GiB sendo liberados · vai a 105.0 GiB livres");
+        let text = lines.join("\n");
+        assert!(text.contains("99.0 GiB   253 subvolumes, o btrfs termina sozinho"), "{text}");
+        assert!(text.contains("preso em snapshots     269.0 GiB"), "{text}");
+        // Subvolumes na fila que não seguram dados: só a linha da lista.
+        report.slices.last_mut().unwrap().bytes = 0;
+        assert!(!plain(&report, 77).join("\n").contains("vai a"));
+    }
+
+    #[test]
     fn held_space_sums_only_the_snapshots() {
         let text = plain(&full_report(), 77).join("\n");
         assert!(text.contains("preso em snapshots     269.0 GiB"), "{text}");
@@ -512,12 +546,12 @@ mod tests {
     fn without_snapshots_nothing_is_recommended() {
         let report = Report {
             total: 100 * GIB,
+            free: 58 * GIB,
             slices: vec![slice(Kind::System, 40, 0), slice(Kind::Trash, 0, 0), slice(Kind::Metadata, 2, 0)],
             items: Vec::new(),
             recommended: vec![slice(Kind::Trash, 0, 0)],
             trashed_fixed: 0,
             rescue: false,
-            dying: 0,
         };
         let text = plain(&report, 77).join("\n");
         assert!(text.contains("nenhum espaço preso em snapshots"));

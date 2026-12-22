@@ -2300,7 +2300,10 @@ struct SpaceTargets {
 /// num terminal, Enter abre a lista de `space_clean`.
 pub fn space() -> Result<()> {
     let (total, free) = disk_bytes(Path::new("/")).context("ler o tamanho do disco")?;
-    space_ui::print_disk(total, free);
+    // A leitura demora: num terminal, o disco aparece antes dela.
+    if crate::ui::term::stdout_is_tty() {
+        space_ui::print_disk(total, free);
+    }
     if has_pending_restore()? {
         bail!(
             "há uma restauração aguardando reboot, e até lá os checkpoints não podem ser lidos.\n  \
@@ -2313,24 +2316,32 @@ pub fn space() -> Result<()> {
     let read = read_space(Path::new(&device));
     space_ui::clear_reading();
     let (targets, scanned) = read?;
+    // Medido de novo: durante a leitura o btrfs pode ter liberado espaço.
+    let (total, free) = disk_bytes(Path::new("/")).context("ler o tamanho do disco")?;
+    space_ui::print_disk(total, free);
     let plan = recommend(&targets, epoch_now()?);
     let freed = |ids: &[u64]| scanned.as_ref().map_or(0, |map| map.freed(ids).data);
     let trashed_fixed =
         plan.groups.iter().filter(|&&i| targets.trashed.get(i).is_some_and(|g| !group::is_auto(g))).count();
     let mut report = space_ui::Report {
         total,
+        free,
         slices: Vec::new(),
         recommended: recommended_slices(&targets, &plan, freed),
         trashed_fixed,
         rescue,
         items: Vec::new(),
-        dying: 0,
     };
     match &scanned {
         Ok(map) => {
-            report.slices = space_slices(&targets, map.stats.data_bytes, total, free, freed);
+            let disk = DiskUse {
+                used: total.saturating_sub(free),
+                data: map.stats.data_bytes,
+                reserved: map.stats.reserved_bytes,
+                dying: map.stats.dead_subvolumes,
+            };
+            report.slices = space_slices(&targets, &disk, freed);
             report.items = space_items(&targets, freed);
-            report.dying = map.stats.dead_subvolumes;
             space_ui::print_report(&report);
         }
         Err(e) => space_ui::print_unavailable(e, &report),
@@ -2659,10 +2670,20 @@ fn is_snapshot_path(path: &str) -> bool {
     !path.contains('/') && (path.contains("_snapg_") || path.contains("_backup_"))
 }
 
+/// `data` só conta o que um subvolume vivo alcança; o que `dying` subvolumes já
+/// apagados ainda seguram aparece em `used`.
+struct DiskUse {
+    used: u64,
+    data: u64,
+    reserved: u64,
+    dying: usize,
+}
+
 /// Cada tipo entra sobre os anteriores e vale o que ele acrescenta: o que dois
 /// tipos dividem só entre si cai no segundo. O resto dos dados é o sistema; o
-/// que não é dado nem livre são os metadados.
-fn space_slices(t: &SpaceTargets, data: u64, total: u64, free: u64, freed: impl Fn(&[u64]) -> u64) -> Vec<Slice> {
+/// que não é dado nem livre são os metadados e, com subvolumes na fila do btrfs,
+/// o que ele ainda vai devolver.
+fn space_slices(t: &SpaceTargets, disk: &DiskUse, freed: impl Fn(&[u64]) -> u64) -> Vec<Slice> {
     let by_auto = |auto: bool| -> Vec<&Vec<u64>> {
         t.groups.iter().zip(&t.group_ids).filter(|(g, _)| group::is_auto(g) == auto).map(|(_, ids)| ids).collect()
     };
@@ -2678,9 +2699,14 @@ fn space_slices(t: &SpaceTargets, data: u64, total: u64, free: u64, freed: impl 
         freed,
     );
     let held: u64 = snapshots.iter().map(|s| s.bytes).sum();
-    let mut slices = vec![Slice { kind: Kind::System, bytes: data.saturating_sub(held), count: 0 }];
+    let mut slices = vec![Slice { kind: Kind::System, bytes: disk.data.saturating_sub(held), count: 0 }];
     slices.extend(snapshots);
-    slices.push(Slice { kind: Kind::Metadata, bytes: total.saturating_sub(free).saturating_sub(data), count: 0 });
+    let rest = disk.used.saturating_sub(disk.data);
+    let freeing = if disk.dying > 0 { rest.saturating_sub(disk.reserved) } else { 0 };
+    slices.push(Slice { kind: Kind::Metadata, bytes: rest - freeing, count: 0 });
+    if disk.dying > 0 {
+        slices.push(Slice { kind: Kind::Freeing, bytes: freeing, count: disk.dying });
+    }
     slices
 }
 
@@ -3035,7 +3061,7 @@ mod tests {
     use super::{
         dedup_trashed_regret_groups, duplicate_regret_groups, duplicate_regrets_matching,
         hide_checkpoint_for_active_regret, is_snapshot_path, other_snapshots, pending_current_subvol,
-        space_items, space_slices, SpaceTargets, delete_chosen, keep_readable, recommend, recommended_slices, snapgroup_id_from_info_xml,
+        space_items, space_slices, SpaceTargets, DiskUse, delete_chosen, keep_readable, recommend, recommended_slices, snapgroup_id_from_info_xml,
         snapgroup_userdata_value_from_info_xml, wait_with_limit, with_hidden_duplicates, xml_text,
     };
     use crate::group::{Group, Member};
@@ -3078,7 +3104,8 @@ mod tests {
         let freed = |ids: &[u64]| -> u64 {
             extents.iter().filter(|(owners, _)| owners.iter().all(|o| ids.contains(o))).map(|(_, b)| b).sum()
         };
-        let slices = space_slices(&targets, 95, 120, 15, freed);
+        let mut disk = DiskUse { used: 105, data: 95, reserved: 10, dying: 0 };
+        let slices = space_slices(&targets, &disk, freed);
         let got: Vec<(Kind, u64, usize)> = slices.iter().map(|s| (s.kind, s.bytes, s.count)).collect();
         assert_eq!(
             got,
@@ -3092,7 +3119,15 @@ mod tests {
                 (Kind::Metadata, 10, 0),
             ]
         );
-        assert_eq!(slices.iter().map(|s| s.bytes).sum::<u64>() + 15, 120);
+        assert_eq!(slices.iter().map(|s| s.bytes).sum::<u64>(), 105);
+
+        // Apagados que o btrfs ainda segura: fora dos metadados, e a soma fecha.
+        disk.used = 135;
+        disk.dying = 4;
+        let slices = space_slices(&targets, &disk, freed);
+        let tail: Vec<(Kind, u64, usize)> = slices[6..].iter().map(|s| (s.kind, s.bytes, s.count)).collect();
+        assert_eq!(tail, [(Kind::Metadata, 10, 0), (Kind::Freeing, 30, 4)]);
+        assert_eq!(slices.iter().map(|s| s.bytes).sum::<u64>(), 135);
 
         let items: Vec<(Kind, u64)> = space_items(&targets, freed).iter().map(|i| (i.kind, i.bytes)).collect();
         assert_eq!(items, [(Kind::Auto, 0), (Kind::Fixed, 5), (Kind::Trash, 10)]);
