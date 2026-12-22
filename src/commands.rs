@@ -2517,7 +2517,7 @@ fn space_targets(toplevel: &Path) -> Result<SpaceTargets> {
     })
 }
 
-/// Uma config do Snapper pode estar em outro disco: os ids dela se confundiriam
+/// Uma config do Snapper pode estar em outro disco, btrfs ou não: os ids dela se confundiriam
 /// com os do disco de `/`, e apagar lá não libera nada aqui. O que não dá para
 /// abrir segue, e vai para `skipped` ao ler os ids.
 fn on_the_root_disk(mut foreign: Vec<Group>) -> Result<Vec<Group>> {
@@ -2559,7 +2559,7 @@ fn delete_foreign(g: &Group, ids: &[u64]) -> (usize, Result<()>) {
         };
         // `Ok(false)` só quando com certeza não é ele: sem conseguir ler, para.
         let still_there = || -> Result<bool> {
-            Ok(path.try_exists().with_context(label)? && btrfs::subvol_id(&path).with_context(label)? == id)
+            Ok(btrfs::subvol_id_if_exists(&path).with_context(label)? == Some(id))
         };
         match still_there() {
             Ok(true) => {}
@@ -2603,7 +2603,7 @@ fn keep_readable<T>(
 /// (como na retenção, uma rajada do pacman não empurra os saves), os saves não
 /// fixos com mais de `OLD_DAYS` dias, menos o último, e o que o snap-pac deixou
 /// há mais de `OLD_DAYS` dias, se com certeza ele não roda mais. Fixos fora da lixeira,
-/// Regret, avulsos do Snapper, órfãos sem data e o que está montado ficam.
+/// Regret, avulsos do Snapper, os que o snap-pac marcou como importantes, órfãos sem data e o que está montado ficam.
 /// Índices do plano: os grupos da lixeira, depois `groups`, depois `snapper`
 /// (ver `Mode::Space`).
 fn recommend(t: &SpaceTargets, now: i64) -> DeletePlan {
@@ -2631,7 +2631,7 @@ fn recommend(t: &SpaceTargets, now: i64) -> DeletePlan {
     };
     if !t.snap_pac_runs {
         let first = t.trashed.len() + t.groups.len();
-        let old = (0..t.snapper.len()).filter(|&i| t.snap_pac[i] && left_behind(&t.snapper[i]) && unused(&t.snapper_ids[i]));
+        let old = (0..t.snapper.len()).filter(|&i| t.snap_pac[i] && !group::is_important(&t.snapper[i]) && left_behind(&t.snapper[i]) && unused(&t.snapper_ids[i]));
         groups.extend(old.map(|i| first + i));
     }
     let orphans = (0..t.orphans.len())
@@ -3481,6 +3481,10 @@ mod tests {
         assert_eq!(plan.groups[5..], [2 + 9]);
         let slices = recommended_slices(&targets, &plan, |ids| ids.len() as u64);
         assert_eq!((slices[3].kind, slices[3].count), (Kind::Snapper, 1));
+        // Só o `post` marcado já segura o par.
+        targets.snapper[0].members[1].snapshot.userdata = Some(json!({"important": "yes"}));
+        assert_eq!(recommend(&targets, now).groups.len(), 5);
+        targets.snapper[0].members[1].snapshot.userdata = None;
         targets.snap_pac_runs = true;
         assert_eq!(recommend(&targets, now).groups.len(), 5);
     }
