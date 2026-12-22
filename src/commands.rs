@@ -310,6 +310,9 @@ fn run_cleanup(cfg: &config::Config) {
     if cfg.keep_groups == 0 && cfg.keep_pacman == 0 {
         return; // ilimitado
     }
+    if sees_half_checkpoints() {
+        return;
+    }
     if let Err(e) = try_cleanup(cfg) {
         snapshots::print_cleanup_failed(&e);
     }
@@ -349,6 +352,9 @@ fn purge_expired_trash(cfg: &config::Config) -> usize {
 }
 
 fn try_purge_expired_trash(cfg: &config::Config) -> (usize, Result<()>) {
+    if sees_half_checkpoints() {
+        return (0, Ok(()));
+    }
     let trashed = match group::list_trashed_groups() {
         Ok(trashed) => trashed,
         Err(e) => return (0, Err(e)),
@@ -1320,6 +1326,9 @@ fn trashed_regret_checkpoint(origin_date: &str) -> Result<Option<Group>> {
 /// Apaga as cópias do Regret `origin_date` na lixeira, menos `keep_id`.
 /// Devolve os snapshots apagados.
 fn purge_duplicate_regrets_in_trash(keep_id: i64, origin_date: &str) -> usize {
+    if sees_half_checkpoints() {
+        return 0;
+    }
     let Ok(groups) = group::list_trashed_groups() else {
         return 0;
     };
@@ -1511,6 +1520,7 @@ fn handle_partial(g: &Group, rerr: RollbackError, mount_path: &Path) -> Result<(
 }
 
 pub fn delete(yes: bool, purge: bool) -> Result<()> {
+    refuse_from_snapshot_boot()?;
     // Gate: não apagar checkpoints com uma restauração pendente de reboot —
     // resolve antes (concluir ou cancelar).
     let cfg = config::load();
@@ -1952,6 +1962,7 @@ fn delete_group_members(g: &Group) -> (usize, Result<()>) {
 /// ou apagar de vez. Não gateia pending — flip de userdata e delete de
 /// snapshots na lixeira não tocam a máquina de restauração pendente.
 pub fn trash() -> Result<()> {
+    refuse_from_snapshot_boot()?;
     let cfg = config::load();
     let all_trashed = group::list_trashed_groups()?;
     if all_trashed.is_empty() {
@@ -2338,6 +2349,23 @@ pub fn space() -> Result<()> {
 /// montado até o reboot também diverge do fstab, mas é o caso do gate de pending.
 fn booted_from_snapshot() -> Result<bool> {
     Ok(boot::detect_rescue_boot()?.is_some_and(|ctx| pending_current_subvol(&ctx.current_subvol).is_none()))
+}
+
+/// `delete` e `trash`: num boot por snapshot, recusa antes de tocar em algo.
+fn refuse_from_snapshot_boot() -> Result<()> {
+    if !booted_from_snapshot()? {
+        return Ok(());
+    }
+    bail!(
+        "o sistema foi iniciado por um snapshot, e daqui os checkpoints aparecem sem o /.\n  \
+         Mexer neles agora deixaria cada um pela metade. Reinicie no sistema normal e repita."
+    )
+}
+
+/// Para as limpezas que rodam sozinhas (retenção, purga da lixeira): na dúvida,
+/// não limpa. O próximo save no sistema normal faz o que ficou.
+fn sees_half_checkpoints() -> bool {
+    booted_from_snapshot().unwrap_or(true)
 }
 
 /// Roda `f` com o top-level montado e desmonta depois, com erro ou sem.
