@@ -37,7 +37,7 @@ pub(crate) fn select_trash_action(
             Some(1) => Mode::TrashPurge,
             _ => return Ok(None),
         };
-        let ctx = DeleteContext { groups, kernel_labels, origins: &origins, orphans: &[], mode, purge_due: &purge_due };
+        let ctx = DeleteContext { groups, kernel_labels, origins: &origins, orphans: &[], mode, purge_due: &purge_due, recommended: None };
         let Some(sel) = delete_ui::select_trash_groups(&ctx, estimate)? else {
             continue;
         };

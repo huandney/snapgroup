@@ -1,9 +1,19 @@
-//! Tela do `snapg space`: para onde foi o disco e o que libera mais. Só
-//! imprime; apagar continua no `delete` e no `trash`.
+//! Tela do `snapg space`: para onde foi o disco, o que vale apagar e o que
+//! libera mais. A lista que apaga é a do `delete` (`Mode::Space`).
 
 use crate::ui::delete::human_bytes;
-use crate::ui::term::{CONTENT_INDENT, PAGE_INDENT, app_header, clear_screen, ellipsize, stdout_is_tty, title};
-use console::style;
+use crate::ui::snapshots::count_text;
+use crate::ui::term::{
+    CONTENT_INDENT, PAGE_INDENT, app_header, clear_screen, ellipsize, mark_content, result, result_section,
+    stdout_is_tty, title,
+};
+use anyhow::{Context, Result};
+use console::{Key, Term, style};
+
+/// Não fixos que a recomendação deixa, os mais novos.
+pub(crate) const KEEP_NEWEST: usize = 5;
+/// Idade a partir da qual um backup órfão é recomendado.
+pub(crate) const ORPHAN_DAYS: i64 = 30;
 
 const BAR_MAX: usize = 72;
 const LABEL_COL: usize = 20;
@@ -44,8 +54,9 @@ pub(crate) struct Item {
 pub(crate) struct Report {
     pub total: u64,
     pub slices: Vec<Slice>,
+    /// Lixeira, órfãos e não fixos que vale apagar, somados nessa ordem.
+    pub recommended: Vec<Slice>,
     pub items: Vec<Item>,
-    pub trash_days: u64,
     /// Subvolumes já apagados que o btrfs ainda está limpando.
     pub dying: usize,
 }
@@ -56,6 +67,7 @@ pub(crate) fn print_disk(total: u64, free: u64) {
     }
     app_header();
     println!("\n{}", disk_line(total, free));
+    mark_content();
 }
 
 /// Barra vazia e aviso enquanto a leitura roda, apagados por `clear_reading`.
@@ -68,7 +80,7 @@ pub(crate) fn print_reading() {
 
 pub(crate) fn clear_reading() {
     if stdout_is_tty() {
-        let _ = console::Term::stdout().clear_last_lines(2);
+        let _ = Term::stdout().clear_last_lines(2);
     }
 }
 
@@ -82,9 +94,77 @@ pub(crate) fn print_report(report: &Report) {
     }
 }
 
+/// Espera a decisão depois do relatório: `true` = Enter. Sem terminal nas duas
+/// pontas não há quem responda, e o comando só imprime.
+pub(crate) fn wait_enter(recommends: bool) -> Result<bool> {
+    let term = Term::stdout();
+    if !term.is_term() || unsafe { libc::isatty(libc::STDIN_FILENO) } != 1 {
+        return Ok(false);
+    }
+    let enter = if recommends { "enter revisa e apaga" } else { "enter abre a lista mesmo assim" };
+    println!("\n{CONTENT_INDENT}{}", style(format!("{enter} · esc sai")).dim());
+    loop {
+        match term.read_key().context("ler tecla")? {
+            Key::Enter => return Ok(true),
+            Key::Escape | Key::Char('q') => return Ok(false),
+            _ => continue,
+        }
+    }
+}
+
+/// "apagando 12 de 38" ao vivo: cada checkpoint leva algumas chamadas ao
+/// Snapper, e dezenas deles passam de um minuto.
+pub(crate) struct Progress {
+    bar: Option<indicatif::ProgressBar>,
+    total: usize,
+    current: std::cell::Cell<usize>,
+}
+
+impl Progress {
+    pub(crate) fn start(total: usize) -> Self {
+        let bar = stdout_is_tty().then(|| crate::ui::term::spinner("apagando…".to_string()));
+        Self { bar, total, current: std::cell::Cell::new(0) }
+    }
+
+    pub(crate) fn step(&self) {
+        self.current.set(self.current.get() + 1);
+        if let Some(bar) = &self.bar {
+            bar.set_message(format!("apagando {} de {}", self.current.get(), self.total));
+        }
+    }
+
+    pub(crate) fn finish(self) {
+        if let Some(bar) = self.bar {
+            bar.finish_and_clear();
+        }
+    }
+}
+
+pub(crate) fn print_deleted(trash: usize, orphans: usize, autos: usize, fixed: usize) {
+    let total = trash + orphans + autos + fixed;
+    if total == 0 {
+        return;
+    }
+    let mut parts = Vec::new();
+    if trash > 0 {
+        parts.push(format!("{trash} da lixeira"));
+    }
+    if orphans > 0 {
+        parts.push(count_text(orphans, "backup órfão", "backups órfãos"));
+    }
+    if autos > 0 {
+        parts.push(count_text(autos, "não fixo", "não fixos"));
+    }
+    if fixed > 0 {
+        parts.push(count_text(fixed, "fixo", "fixos"));
+    }
+    result_section("Apagado");
+    result(format_args!("{} {}", count_text(total, "item", "itens"), style(format!("· {}", parts.join(", "))).dim()));
+}
+
 /// Colunas úteis. Fora de um terminal o `console` responde 80.
 fn width() -> usize {
-    (console::Term::stdout().size().1 as usize).saturating_sub(CONTENT_INDENT.len()).max(20)
+    (Term::stdout().size().1 as usize).saturating_sub(CONTENT_INDENT.len()).max(20)
 }
 
 fn print_placeholder(text: &str) {
@@ -112,7 +192,7 @@ fn disk_line(total: u64, free: u64) -> String {
 fn report_lines(report: &Report, width: usize) -> Vec<String> {
     let mut out = vec![format!("{CONTENT_INDENT}{}", bar(&report.slices, report.total, bar_cells(width))), String::new()];
     let shown = report.slices.iter().filter(|s| s.bytes > 0 || s.count > 0);
-    out.extend(shown.map(|s| slice_line(s, width)));
+    out.extend(shown.map(|s| slice_line(s, detail(s), width)));
 
     let held: u64 = report.slices.iter().filter(|s| is_snapshot(s.kind)).map(|s| s.bytes).sum();
     let any_snapshot = report.slices.iter().any(|s| is_snapshot(s.kind) && s.count > 0);
@@ -132,8 +212,10 @@ fn report_lines(report: &Report, width: usize) -> Vec<String> {
         let text = format!("o btrfs ainda está apagando {} subvolume(s): o espaço deles está em metadados", report.dying);
         out.push(format!("{CONTENT_INDENT}{}", style(ellipsize(&text, width)).dim()));
     }
+    if any_snapshot {
+        out.extend(recommended_lines(&report.recommended, width));
+    }
     out.extend(top_lines(&report.items, width));
-    out.extend(clean_lines(report, width));
     out
 }
 
@@ -157,14 +239,13 @@ fn bar(slices: &[Slice], total: u64, cells: usize) -> String {
     out + &style("░".repeat(cells - used)).dim().to_string()
 }
 
-fn slice_line(slice: &Slice, width: usize) -> String {
+fn slice_line(slice: &Slice, detail: String, width: usize) -> String {
     let base = format!(
         "{CONTENT_INDENT}{} {:<LABEL_COL$}{:>SIZE_COL$}",
         paint("■", slice.kind),
         label(slice.kind),
         human_bytes(slice.bytes)
     );
-    let detail = detail(slice);
     if detail.is_empty() || width < DETAIL_MIN_WIDTH {
         return base;
     }
@@ -199,7 +280,7 @@ fn detail(slice: &Slice) -> String {
 fn paint(text: &str, kind: Kind) -> String {
     match kind {
         Kind::System => text.to_string(),
-        Kind::Trash => style(text).color256(108).to_string(),
+        Kind::Trash => style(text).color256(crate::ui::delete::TRASH_COLOR).to_string(),
         // As três cores da barra do `delete`.
         Kind::Orphan => style(text).yellow().to_string(),
         Kind::Auto => style(text).cyan().to_string(),
@@ -247,31 +328,30 @@ fn tag(kind: Kind) -> &'static str {
     }
 }
 
-/// Só os comandos que têm o que apagar.
-fn clean_lines(report: &Report, width: usize) -> Vec<String> {
-    let has = |kind| report.slices.iter().any(|s| s.kind == kind && s.count > 0);
-    let mut hints = Vec::new();
-    if has(Kind::Trash) {
-        hints.push(("snapg trash", "lixeira: “Apagar de vez” libera na hora".to_string()));
+/// O total e uma linha por tipo, com o motivo.
+fn recommended_lines(slices: &[Slice], width: usize) -> Vec<String> {
+    let heading = title("▪ Recomendado");
+    let shown: Vec<&Slice> = slices.iter().filter(|s| s.count > 0).collect();
+    if shown.is_empty() {
+        let text = style("nada a apagar: o que resta é fixo ou recente").dim();
+        return vec![String::new(), format!("{PAGE_INDENT}{heading}  {text}")];
     }
-    let mut leaves = Vec::new();
-    if has(Kind::Orphan) {
-        leaves.push("órfãos saem na hora".to_string());
-    }
-    if has(Kind::Auto) || has(Kind::Fixed) {
-        leaves.push(format!("checkpoints, após {} dias na lixeira", report.trash_days));
-    }
-    if !leaves.is_empty() {
-        hints.push(("snapg delete", leaves.join("; ")));
-    }
-    if hints.is_empty() {
-        return Vec::new();
-    }
-    let mut out = vec![String::new(), format!("{PAGE_INDENT}{}", title("▪ Limpar"))];
-    out.extend(hints.iter().map(|(command, text)| {
-        format!("{CONTENT_INDENT}{command:<15}{}", style(ellipsize(text, width.saturating_sub(15))).dim())
-    }));
+    let total: u64 = shown.iter().map(|s| s.bytes).sum();
+    let mut out = vec![
+        String::new(),
+        format!("{PAGE_INDENT}{heading}  apagar libera {}{}", human_bytes(total), style(", sem tocar nos fixos").dim()),
+    ];
+    out.extend(shown.iter().map(|s| slice_line(s, reason(s), width)));
     out
+}
+
+fn reason(slice: &Slice) -> String {
+    let n = slice.count;
+    match slice.kind {
+        Kind::Trash => count_text(n, "checkpoint já descartado", "checkpoints já descartados"),
+        Kind::Orphan => format!("{n} com mais de {ORPHAN_DAYS} dias"),
+        _ => format!("{}; ficam os {KEEP_NEWEST} mais novos", count_text(n, "antigo", "antigos")),
+    }
 }
 
 #[cfg(test)]
@@ -309,7 +389,7 @@ mod tests {
                 item(Kind::Fixed, "sexto", 3),
                 item(Kind::Fixed, "vazio", 0),
             ],
-            trash_days: 15,
+            recommended: vec![slice(Kind::Trash, 39, 9), slice(Kind::Orphan, 0, 0), slice(Kind::Auto, 84, 26)],
             dying: 0,
         }
     }
@@ -332,7 +412,17 @@ mod tests {
         let text = plain(&full_report(), 77).join("\n");
         assert!(text.contains("preso em snapshots     269.0 GiB"), "{text}");
         assert!(text.contains("1 restore antigo") && text.contains("31 checkpoints"));
-        assert!(text.contains("órfãos saem na hora; checkpoints, após 15 dias na lixeira"));
+    }
+
+    #[test]
+    fn recommendation_gives_the_total_and_the_reasons() {
+        let mut report = full_report();
+        let text = plain(&report, 77).join("\n");
+        assert!(text.contains("▪ Recomendado  apagar libera 123.0 GiB, sem tocar nos fixos"), "{text}");
+        assert!(text.contains("9 checkpoints já descartados") && text.contains("26 antigos; ficam os 5 mais novos"));
+        assert!(!text.contains("com mais de 30 dias"));
+        report.recommended.clear();
+        assert!(plain(&report, 77).join("\n").contains("nada a apagar"));
     }
 
     #[test]
@@ -345,17 +435,17 @@ mod tests {
     }
 
     #[test]
-    fn without_snapshots_nothing_suggests_cleaning() {
+    fn without_snapshots_nothing_is_recommended() {
         let report = Report {
             total: 100 * GIB,
             slices: vec![slice(Kind::System, 40, 0), slice(Kind::Trash, 0, 0), slice(Kind::Metadata, 2, 0)],
             items: Vec::new(),
-            trash_days: 15,
+            recommended: vec![slice(Kind::Trash, 0, 0)],
             dying: 0,
         };
         let text = plain(&report, 77).join("\n");
         assert!(text.contains("nenhum espaço preso em snapshots"));
-        assert!(!text.contains("lixeira") && !text.contains("Limpar") && !text.contains("Maiores"));
+        assert!(!text.contains("lixeira") && !text.contains("Recomendado") && !text.contains("Maiores"));
     }
 
     #[test]

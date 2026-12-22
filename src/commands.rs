@@ -3,6 +3,7 @@ use crate::btrfs;
 use crate::config;
 use crate::doctor;
 use crate::group::{self, Group, Member};
+use crate::lock;
 use crate::orphan::{self, OrphanBackup};
 use crate::pacman;
 use crate::pacman_hooks;
@@ -14,7 +15,7 @@ use crate::ui::restore::{
     Fat32BootAction, PendingAction, PendingPromptInfo, PendingSyncAction, PostRestoreAction,
     RegretEntry, RegretInfo, RestorePlan, select_restore_plan,
 };
-use crate::ui::delete::{self as delete_ui, DeleteContext, Estimate};
+use crate::ui::delete::{self as delete_ui, DeleteContext, DeletePlan, Estimate};
 use crate::ui::snapshots;
 use crate::ui::space::{self as space_ui, Item, Kind, Slice};
 use crate::ui::term::{clear_screen, confirm, header};
@@ -1593,7 +1594,7 @@ fn delete_interactive(
     let mut space = SpaceEstimator::start(groups, &orphans, mount_path);
     let mode = delete_ui::Mode::Delete { purge, trash_days };
     let origins = pacman_log::origin_labels(groups);
-    let ctx = DeleteContext { groups, kernel_labels: &kernel_labels, origins: &origins, orphans: &orphans, mode, purge_due: &[] };
+    let ctx = DeleteContext { groups, kernel_labels: &kernel_labels, origins: &origins, orphans: &orphans, mode, purge_due: &[], recommended: None };
     // Wizard interativo no alternate screen; a ação roda fora, no normal.
     let Some(plan) = delete_ui::select_delete_plan(&ctx, &mut |g, o| space.estimate(g, o))? else {
         snapshots::print_delete_cancelled();
@@ -1735,8 +1736,8 @@ struct SpaceEstimator {
     map: Option<std::result::Result<space::SpaceMap, String>>,
     group_ids: SubvolIds,
     orphan_ids: SubvolIds,
-    /// Por checkpoint: automático (entra na retenção) ou fixo.
-    auto: Vec<bool>,
+    /// Por checkpoint: da lixeira (só no `space`), não fixo ou fixo.
+    kinds: Vec<Kind>,
 }
 
 impl SpaceEstimator {
@@ -1754,8 +1755,12 @@ impl SpaceEstimator {
             }
             Err(e) => (Vec::new(), Vec::new(), Some(Err(format!("{e:#}"))), None),
         };
-        let auto = groups.iter().map(group::is_auto).collect();
-        Self { scan, map, group_ids, orphan_ids, auto }
+        let kinds = groups.iter().map(checkpoint_kind).collect();
+        Self { scan, map, group_ids, orphan_ids, kinds }
+    }
+
+    fn ids_of(&self, groups: &BTreeSet<usize>, kind: Kind) -> Vec<u64> {
+        groups.iter().filter(|&&i| self.kinds[i] == kind).flat_map(|&i| self.group_ids[i].iter().copied()).collect()
     }
 
     fn estimate(&mut self, groups: &BTreeSet<usize>, orphans: &BTreeSet<usize>) -> Estimate {
@@ -1773,17 +1778,20 @@ impl SpaceEstimator {
             Some(Ok(map)) => map,
         };
         // Cada tipo entra sobre os anteriores: o que ele acrescenta é a parte
-        // dele. Assim as três partes somam o total da seleção. Só dados: é o
-        // que volta ao livre do `df`.
-        let mut ids: Vec<u64> = orphans.iter().flat_map(|&i| self.orphan_ids[i].iter().copied()).collect();
-        let orphans_freed = map.freed(&ids).data;
-        ids.extend(groups.iter().filter(|&&i| self.auto[i]).flat_map(|&i| self.group_ids[i].iter().copied()));
+        // dele. Assim as partes somam o total da seleção. Só dados: é o que
+        // volta ao livre do `df`.
+        let mut ids = self.ids_of(groups, Kind::Trash);
+        let trash = map.freed(&ids).data;
+        ids.extend(orphans.iter().flat_map(|&i| self.orphan_ids[i].iter().copied()));
+        let with_orphans = map.freed(&ids).data;
+        ids.extend(self.ids_of(groups, Kind::Auto));
         let with_auto = map.freed(&ids).data;
-        ids.extend(groups.iter().filter(|&&i| !self.auto[i]).flat_map(|&i| self.group_ids[i].iter().copied()));
+        ids.extend(self.ids_of(groups, Kind::Fixed));
         let all = map.freed(&ids);
         Estimate::Ready {
-            orphans: orphans_freed,
-            auto: with_auto.saturating_sub(orphans_freed),
+            trash,
+            orphans: with_orphans.saturating_sub(trash),
+            auto: with_auto.saturating_sub(with_orphans),
             fixed: all.data.saturating_sub(with_auto),
             metadata: all.metadata,
             scanned: map.stats.data_bytes,
@@ -2268,14 +2276,19 @@ struct SpaceTargets {
     orphan_ids: SubvolIds,
     /// Snapshots sem checkpoint do snapg: o Regret e os avulsos do Snapper.
     others: Vec<u64>,
+    /// Em uso agora: nunca recomendados.
+    mounted: HashSet<u64>,
+    /// Todos os subvolumes do disco, para saber se algo mudou desde a leitura.
+    all: BTreeSet<u64>,
 }
 
-/// `snapg space`: divide o disco entre o sistema atual e cada tipo de snapshot
-/// e mostra os itens que mais liberam. Só leitura.
+/// `snapg space`: divide o disco entre o sistema atual e cada tipo de snapshot,
+/// recomenda o que apagar e mostra os itens que mais liberam. Só lê e imprime;
+/// num terminal, Enter abre a lista de `space_clean`.
 pub fn space() -> Result<()> {
     let (total, free) = disk_bytes(Path::new("/")).context("ler o tamanho do disco")?;
     let device = btrfs::fs_device("/")?;
-    let targets = space_targets(&device)?;
+    let targets = with_toplevel(|toplevel| space_targets(&device, toplevel))?;
     space_ui::print_disk(total, free);
     space_ui::print_reading();
     let scanned = space::scan(Path::new(&device));
@@ -2287,41 +2300,206 @@ pub fn space() -> Result<()> {
             return Ok(());
         }
     };
-    let slices = space_slices(&targets, map.stats.data_bytes, total, free, |ids| map.freed(ids).data);
+    let freed = |ids: &[u64]| map.freed(ids).data;
+    let plan = recommend(&targets, epoch_now()?);
+    let slices = space_slices(&targets, map.stats.data_bytes, total, free, freed);
     space_ui::print_report(&space_ui::Report {
         total,
         slices,
-        items: space_items(&targets, |ids| map.freed(ids).data),
-        trash_days: config::load().trash_prune_days,
+        recommended: recommended_slices(&targets, &plan, freed),
+        items: space_items(&targets, freed),
         dying: map.stats.dead_subvolumes,
     });
-    Ok(())
+    if targets.is_empty() || !space_ui::wait_enter(plan != DeletePlan::default())? {
+        return Ok(());
+    }
+
+    // A tela acima não segura o lock. Daqui em diante algo pode ser apagado:
+    // com o lock, tudo é relido, e a lista não depende do que estava na tela.
+    let _lock = lock::acquire()?;
+    if gate_pending_restore_if_any(&snapper::list_configs()?)? {
+        return Ok(());
+    }
+    with_toplevel(|toplevel| {
+        let fresh = space_targets(&device, toplevel)?;
+        let map = (fresh.all == targets.all).then_some(map);
+        space_clean(&device, toplevel, fresh, map)
+    })
 }
 
-/// Os ids saem do top-level montado, que é solto antes da leitura do disco.
-fn space_targets(device: &str) -> Result<SpaceTargets> {
-    let configs = snapper::list_configs()?;
+/// Roda `f` com o top-level montado e desmonta depois, com erro ou sem.
+fn with_toplevel<T>(f: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+    let uuid = btrfs::fs_uuid("/")?;
+    let mount_path = rollback::toplevel_mount_path(&uuid);
+    btrfs::mount_toplevel(&uuid, &mount_path).context("mount toplevel falhou")?;
+    let result = f(&mount_path);
+    let _ = btrfs::umount_toplevel(&mount_path);
+    result
+}
+
+impl SpaceTargets {
+    /// Nada que o snapg saiba apagar.
+    fn is_empty(&self) -> bool {
+        self.trashed.is_empty() && self.groups.is_empty() && self.orphans.is_empty()
+    }
+}
+
+fn space_targets(device: &str, toplevel: &Path) -> Result<SpaceTargets> {
     let groups = group::list_groups()?;
     let all_trashed = group::list_trashed_groups()?;
     // Como na tela da lixeira: cada Regret leva junto as cópias escondidas.
     let trashed = with_hidden_duplicates(&dedup_trashed_regret_groups(&all_trashed), &all_trashed);
-    let bases = config_base_subvols(&configs)?;
+    let orphans = orphan::find(toplevel, &config_base_subvols(&snapper::list_configs()?)?)?;
+    let (group_ids, orphan_ids) = subvol_ids(&groups, &orphans, toplevel)?;
+    let (trashed_ids, _) = subvol_ids(&trashed, &[], toplevel)?;
+    let mounted: HashSet<u64> = btrfs::mounted_subvol_ids(device)?.into_iter().collect();
+    let subvols = btrfs::all_subvolumes(toplevel)?;
+    // Um snapshot montado está em uso: conta como sistema.
+    let mut claimed = mounted.clone();
+    claimed.extend([&group_ids, &orphan_ids, &trashed_ids].into_iter().flatten().flatten());
+    let others = other_snapshots(&subvols, &claimed);
+    let all = subvols.iter().map(|(id, _)| *id).collect();
+    Ok(SpaceTargets { trashed, trashed_ids, groups, group_ids, orphans, orphan_ids, others, mounted, all })
+}
 
-    let uuid = btrfs::fs_uuid("/")?;
-    let mount_path = rollback::toplevel_mount_path(&uuid);
-    btrfs::mount_toplevel(&uuid, &mount_path).context("mount toplevel falhou")?;
-    let result = (|| -> Result<SpaceTargets> {
-        let orphans = orphan::find(&mount_path, &bases)?;
-        let (group_ids, orphan_ids) = subvol_ids(&groups, &orphans, &mount_path)?;
-        let (trashed_ids, _) = subvol_ids(&trashed, &[], &mount_path)?;
-        // Um snapshot montado está em uso: conta como sistema.
-        let mut claimed: HashSet<u64> = btrfs::mounted_subvol_ids(device)?.into_iter().collect();
-        claimed.extend([&group_ids, &orphan_ids, &trashed_ids].into_iter().flatten().flatten());
-        let others = other_snapshots(&btrfs::all_subvolumes(&mount_path)?, &claimed);
-        Ok(SpaceTargets { trashed, trashed_ids, groups, group_ids, orphans, orphan_ids, others })
-    })();
-    let _ = btrfs::umount_toplevel(&mount_path);
-    result
+/// O que o `space` recomenda apagar: a lixeira inteira, os órfãos com mais de
+/// `ORPHAN_DAYS` dias e os não fixos além dos `KEEP_NEWEST` mais novos. Fixos,
+/// Regret, órfãos sem data e o que está montado ficam. Índices do plano: os
+/// grupos da lixeira primeiro, depois `groups` (ver `Mode::Space`).
+fn recommend(t: &SpaceTargets, now: i64) -> DeletePlan {
+    let unused = |ids: &[u64]| !ids.iter().any(|id| t.mounted.contains(id));
+    let oldest_kept = now - space_ui::ORPHAN_DAYS * 86_400;
+    let mut groups: Vec<usize> = (0..t.trashed.len()).filter(|&i| unused(&t.trashed_ids[i])).collect();
+    let mut autos: Vec<usize> = (0..t.groups.len()).filter(|&i| group::is_auto(&t.groups[i])).collect();
+    // O id é o instante do save: o mais novo primeiro, sem depender da lista.
+    autos.sort_by_key(|&i| std::cmp::Reverse(t.groups[i].id));
+    let mut old: Vec<usize> = autos.into_iter().skip(space_ui::KEEP_NEWEST).filter(|&i| unused(&t.group_ids[i])).collect();
+    old.sort_unstable();
+    groups.extend(old.into_iter().map(|i| t.trashed.len() + i));
+    let orphans = (0..t.orphans.len())
+        .filter(|&i| t.orphans[i].epoch.is_some_and(|epoch| epoch < oldest_kept) && unused(&t.orphan_ids[i]))
+        .collect();
+    DeletePlan { groups, orphans }
+}
+
+/// O que cada tipo do plano libera, cada um sobre os anteriores.
+fn recommended_slices(t: &SpaceTargets, plan: &DeletePlan, freed: impl Fn(&[u64]) -> u64) -> Vec<Slice> {
+    let split = plan.groups.partition_point(|&i| i < t.trashed.len());
+    let (trashed, autos) = plan.groups.split_at(split);
+    accumulate(
+        [
+            (Kind::Trash, trashed.iter().map(|&i| &t.trashed_ids[i]).collect()),
+            (Kind::Orphan, plan.orphans.iter().map(|&i| &t.orphan_ids[i]).collect()),
+            (Kind::Auto, autos.iter().map(|&i| &t.group_ids[i - t.trashed.len()]).collect()),
+        ],
+        freed,
+    )
+}
+
+/// Lista com a recomendação marcada → revisão → apagar de vez.
+fn space_clean(device: &str, toplevel: &Path, t: SpaceTargets, map: Option<space::SpaceMap>) -> Result<()> {
+    let plan = recommend(&t, epoch_now()?);
+    let trashed = t.trashed.len();
+    let groups: Vec<Group> = t.trashed.into_iter().chain(t.groups).collect();
+    let mut kinds = vec![Kind::Trash; trashed];
+    kinds.extend(groups[trashed..].iter().map(checkpoint_kind));
+    // Subvolume novo ou apagado desde a leitura: lê de novo, em segundo plano.
+    let scan = map.is_none().then(|| {
+        let device = PathBuf::from(device);
+        std::thread::spawn(move || space::scan(&device))
+    });
+    let mut estimator = SpaceEstimator {
+        scan,
+        map: map.map(Ok),
+        group_ids: t.trashed_ids.into_iter().chain(t.group_ids).collect(),
+        orphan_ids: t.orphan_ids,
+        kinds,
+    };
+    let ctx = DeleteContext {
+        groups: &groups,
+        kernel_labels: &group::kernel_labels(&groups, toplevel),
+        origins: &pacman_log::origin_labels(&groups),
+        orphans: &t.orphans,
+        mode: delete_ui::Mode::Space { trashed },
+        purge_due: &[],
+        recommended: Some(&plan),
+    };
+    let Some(chosen) = delete_ui::select_delete_plan(&ctx, &mut |g, o| estimator.estimate(g, o))? else {
+        snapshots::print_delete_cancelled();
+        return Ok(());
+    };
+    let predicted = estimator.freed(&chosen.groups.iter().copied().collect(), &chosen.orphans.iter().copied().collect());
+
+    let free_before = free_bytes(Path::new("/"));
+    let progress = space_ui::Progress::start(chosen.groups.len() + chosen.orphans.len());
+    let done = delete_chosen(
+        &chosen,
+        |i| {
+            progress.step();
+            delete_orphan(&t.orphans[i], toplevel)
+        },
+        |i| {
+            progress.step();
+            delete_group_members(&groups[i])
+        },
+    );
+    progress.finish();
+    let count = |kind| done.groups.iter().filter(|&&i| estimator.kinds[i] == kind).count();
+    space_ui::print_deleted(count(Kind::Trash), done.orphans.len(), count(Kind::Auto), count(Kind::Fixed));
+    if done.subvolumes > 0 {
+        report_freed(free_before, predicted.filter(|_| done.error.is_none()), false);
+    }
+    done.error.map_or(Ok(()), Err)
+}
+
+/// O que `delete_chosen` apagou por inteiro, os subvolumes que saíram (também
+/// os de um item que falhou no meio) e a falha que parou tudo.
+#[derive(Default)]
+struct Deleted {
+    groups: Vec<usize>,
+    orphans: Vec<usize>,
+    subvolumes: usize,
+    error: Option<anyhow::Error>,
+}
+
+/// Apaga só o que está em `plan`, um item por vez, e para na primeira falha: o
+/// que ainda não saiu fica como estava. As funções recebem o índice do plano.
+fn delete_chosen(
+    plan: &DeletePlan,
+    mut orphan: impl FnMut(usize) -> (usize, Result<()>),
+    mut group: impl FnMut(usize) -> (usize, Result<()>),
+) -> Deleted {
+    let mut done = Deleted::default();
+    for &i in &plan.orphans {
+        let (n, result) = orphan(i);
+        done.subvolumes += n;
+        if let Err(e) = result {
+            done.error = Some(e);
+            return done;
+        }
+        done.orphans.push(i);
+    }
+    for &i in &plan.groups {
+        let (n, result) = group(i);
+        done.subvolumes += n;
+        if let Err(e) = result {
+            done.error = Some(e);
+            return done;
+        }
+        done.groups.push(i);
+    }
+    done
+}
+
+fn delete_orphan(orphan: &OrphanBackup, toplevel: &Path) -> (usize, Result<()>) {
+    let mut deleted = 0;
+    for name in &orphan.subvols {
+        if let Err(e) = btrfs::delete_subvolume_tree(toplevel, name) {
+            return (deleted, Err(e.context(format!("apagar {name}"))));
+        }
+        deleted += 1;
+    }
+    (deleted, Ok(()))
 }
 
 /// Snapshots do Snapper e sobras de restore que não estão em `claimed`.
@@ -2354,24 +2532,39 @@ fn space_slices(t: &SpaceTargets, data: u64, total: u64, free: u64, freed: impl 
         t.groups.iter().zip(&t.group_ids).filter(|(g, _)| group::is_auto(g) == auto).map(|(_, ids)| ids).collect()
     };
     let others: Vec<Vec<u64>> = t.others.iter().map(|&id| vec![id]).collect();
+    let snapshots = accumulate(
+        [
+            (Kind::Trash, t.trashed_ids.iter().collect()),
+            (Kind::Orphan, t.orphan_ids.iter().collect()),
+            (Kind::Auto, by_auto(true)),
+            (Kind::Fixed, by_auto(false)),
+            (Kind::Other, others.iter().collect()),
+        ],
+        freed,
+    );
+    let held: u64 = snapshots.iter().map(|s| s.bytes).sum();
+    let mut slices = vec![Slice { kind: Kind::System, bytes: data.saturating_sub(held), count: 0 }];
+    slices.extend(snapshots);
+    slices.push(Slice { kind: Kind::Metadata, bytes: total.saturating_sub(free).saturating_sub(data), count: 0 });
+    slices
+}
+
+/// Soma os tipos na ordem: cada fatia é o que o tipo libera a mais.
+fn accumulate<const N: usize>(kinds: [(Kind, Vec<&Vec<u64>>); N], freed: impl Fn(&[u64]) -> u64) -> Vec<Slice> {
     let mut ids: Vec<u64> = Vec::new();
     let mut before = 0;
-    let mut slices = vec![Slice { kind: Kind::System, bytes: 0, count: 0 }];
-    for (kind, members) in [
-        (Kind::Trash, t.trashed_ids.iter().collect()),
-        (Kind::Orphan, t.orphan_ids.iter().collect()),
-        (Kind::Auto, by_auto(true)),
-        (Kind::Fixed, by_auto(false)),
-        (Kind::Other, others.iter().collect::<Vec<_>>()),
-    ] {
+    let mut slices = Vec::new();
+    for (kind, members) in kinds {
         ids.extend(members.iter().copied().flatten());
         let after = freed(&ids);
         slices.push(Slice { kind, bytes: after - before, count: members.len() });
         before = after;
     }
-    slices[0].bytes = data.saturating_sub(before);
-    slices.push(Slice { kind: Kind::Metadata, bytes: total.saturating_sub(free).saturating_sub(data), count: 0 });
     slices
+}
+
+fn checkpoint_kind(g: &Group) -> Kind {
+    if group::is_auto(g) { Kind::Auto } else { Kind::Fixed }
 }
 
 /// Tudo que `delete` e `trash` sabem apagar, com o que cada um libera sozinho.
@@ -2385,7 +2578,7 @@ fn space_items(t: &SpaceTargets, freed: impl Fn(&[u64]) -> u64) -> Vec<Item> {
     };
     let mut items: Vec<Item> = Vec::new();
     items.extend(t.groups.iter().zip(&t.group_ids).map(|(g, ids)| {
-        checkpoint(g, ids, if group::is_auto(g) { Kind::Auto } else { Kind::Fixed })
+        checkpoint(g, ids, checkpoint_kind(g))
     }));
     items.extend(t.trashed.iter().zip(&t.trashed_ids).map(|(g, ids)| checkpoint(g, ids, Kind::Trash)));
     items.extend(t.orphans.iter().zip(&t.orphan_ids).map(|(o, ids)| Item {
@@ -2707,7 +2900,7 @@ mod tests {
     use super::{
         dedup_trashed_regret_groups, duplicate_regret_groups, duplicate_regrets_matching,
         hide_checkpoint_for_active_regret, is_snapshot_path, other_snapshots, pending_current_subvol,
-        space_items, space_slices, SpaceTargets, snapgroup_id_from_info_xml,
+        space_items, space_slices, SpaceTargets, delete_chosen, recommend, recommended_slices, snapgroup_id_from_info_xml,
         snapgroup_userdata_value_from_info_xml, wait_with_limit, with_hidden_duplicates, xml_text,
     };
     use crate::group::{Group, Member};
@@ -2715,7 +2908,7 @@ mod tests {
     use crate::ui::restore::RegretInfo;
     use crate::ui::space::Kind;
     use serde_json::json;
-    use std::collections::HashSet;
+    use std::collections::{BTreeSet, HashSet};
 
     fn space_group(id: i64, auto: &str) -> Group {
         let snapshot = Snapshot {
@@ -2740,6 +2933,8 @@ mod tests {
             orphans: Vec::new(),
             orphan_ids: Vec::new(),
             others: vec![4],
+            mounted: HashSet::new(),
+            all: BTreeSet::new(),
         };
         // Extents: (quem os alcança, bytes). O sistema atual é o 9.
         let extents: [(&[u64], u64); 6] =
@@ -2765,6 +2960,97 @@ mod tests {
 
         let items: Vec<(Kind, u64)> = space_items(&targets, freed).iter().map(|i| (i.kind, i.bytes)).collect();
         assert_eq!(items, [(Kind::Auto, 0), (Kind::Fixed, 5), (Kind::Trash, 10)]);
+    }
+
+    fn old_orphan(epoch: Option<i64>) -> crate::orphan::OrphanBackup {
+        crate::orphan::OrphanBackup {
+            label: "x".to_string(),
+            subvols: vec!["@_backup_x".to_string()],
+            bases: vec!["@".to_string()],
+            created: String::new(),
+            epoch,
+        }
+    }
+
+    /// Lixeira 1 e 2; vivos do mais novo ao mais antigo, com um fixo no meio.
+    fn cleanable() -> SpaceTargets {
+        let day = 86_400;
+        let groups: Vec<Group> =
+            (0..9).map(|n| space_group(100 - n, if n == 6 { "0" } else { "1" })).collect();
+        SpaceTargets {
+            trashed: vec![space_group(1, "0"), space_group(2, "1")],
+            trashed_ids: vec![vec![1], vec![2]],
+            group_ids: groups.iter().map(|g| vec![g.id as u64]).collect(),
+            groups,
+            orphans: vec![old_orphan(Some(9 * day)), old_orphan(Some(80 * day)), old_orphan(None)],
+            orphan_ids: vec![vec![21], vec![22], vec![23]],
+            others: vec![30],
+            mounted: HashSet::new(),
+            all: BTreeSet::new(),
+        }
+    }
+
+    #[test]
+    fn recommends_trash_old_orphans_and_autos_beyond_the_newest() {
+        let now = 100 * 86_400;
+        let targets = cleanable();
+        let plan = recommend(&targets, now);
+        // 2 da lixeira; dos vivos, 0..=4 são os 5 não fixos mais novos e o 6 é fixo.
+        assert_eq!(plan.groups, [0, 1, 2 + 5, 2 + 7, 2 + 8]);
+        assert_eq!(plan.orphans, [0]);
+        let counts: Vec<(Kind, u64, usize)> = recommended_slices(&targets, &plan, |ids| ids.len() as u64)
+            .iter()
+            .map(|s| (s.kind, s.bytes, s.count))
+            .collect();
+        assert_eq!(counts, [(Kind::Trash, 2, 2), (Kind::Orphan, 1, 1), (Kind::Auto, 3, 3)]);
+    }
+
+    #[test]
+    fn mounted_snapshots_are_never_recommended() {
+        let mut targets = cleanable();
+        targets.mounted = HashSet::from([2, 21, 93]);
+        let plan = recommend(&targets, 100 * 86_400);
+        assert_eq!(plan.groups, [0, 2 + 5, 2 + 8]);
+        assert!(plan.orphans.is_empty());
+    }
+
+    #[test]
+    fn recommendation_does_not_depend_on_the_list_order() {
+        let mut targets = cleanable();
+        targets.groups.reverse();
+        targets.group_ids.reverse();
+        let plan = recommend(&targets, 100 * 86_400);
+        let ids: Vec<i64> = plan.groups[2..].iter().map(|&i| targets.groups[i - 2].id).collect();
+        assert_eq!(ids, [92, 93, 95]);
+    }
+
+    #[test]
+    fn deletes_only_what_was_chosen_and_stops_at_the_first_failure() {
+        let plan = super::DeletePlan { groups: vec![1, 4, 6], orphans: vec![2] };
+        let run = |fails: usize| {
+            let calls = std::cell::RefCell::new(Vec::new());
+            let done = delete_chosen(
+                &plan,
+                |i| {
+                    calls.borrow_mut().push(("orphan", i));
+                    (2, Ok(()))
+                },
+                |i| {
+                    calls.borrow_mut().push(("group", i));
+                    if i == fails { (1, Err(anyhow::anyhow!("falhou"))) } else { (3, Ok(())) }
+                },
+            );
+            (done, calls.into_inner())
+        };
+        let (done, calls) = run(usize::MAX);
+        assert_eq!(calls, [("orphan", 2), ("group", 1), ("group", 4), ("group", 6)]);
+        assert_eq!((done.orphans, done.groups, done.subvolumes), (vec![2], vec![1, 4, 6], 11));
+        assert!(done.error.is_none());
+
+        let (done, calls) = run(4);
+        assert_eq!(calls, [("orphan", 2), ("group", 1), ("group", 4)]);
+        assert_eq!((done.groups, done.subvolumes), (vec![1], 6));
+        assert!(done.error.is_some());
     }
 
     #[test]

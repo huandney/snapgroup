@@ -21,6 +21,8 @@ pub struct OrphanBackup {
     pub bases: Vec<String>,
     /// Instante do backup do primeiro membro, hora local (ex: "2026-04-30 17:32:41").
     pub created: String,
+    /// O mesmo instante em segundos; `None` se nem o nome nem o btrfs dizem.
+    pub epoch: Option<i64>,
 }
 
 /// Um restore cria um backup por subvolume, com segundos de diferença (o do
@@ -122,6 +124,7 @@ fn group_by_time(mut items: Vec<Candidate>, bases: &[String]) -> Vec<OrphanBacku
             OrphanBackup {
                 label: members[0].label.clone(),
                 created: members[0].created.clone(),
+                epoch: members[0].epoch,
                 subvols: members.into_iter().map(|m| m.name).collect(),
                 bases: present,
             }
