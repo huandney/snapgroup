@@ -586,7 +586,7 @@ fn fstab_root_subvol() -> Option<String> {
     parse_fstab_root_subvol(&content)
 }
 
-/// Subvol que o fstab declara para `/` (normalizado, sem "/" inicial — ex: "@").
+/// Subvol que o fstab declara para `/` (normalizado, sem "/" nas pontas — ex: "@").
 /// É o root que boota por padrão. Serve para operar no `@` certo mesmo de dentro
 /// de um boot de resgate, onde `/` é um snapshot e não o `@`.
 pub fn default_root_subvol() -> Option<String> {
@@ -617,7 +617,7 @@ fn parse_fstab_root_subvol(content: &str) -> Option<String> {
 
 /// Subvol sem a `/` inicial, para comparar fstab ("/@") e FSROOT ("/@/...").
 fn normalize_subvol(s: &str) -> String {
-    s.trim().trim_start_matches('/').to_string()
+    s.trim().trim_matches('/').to_string()
 }
 
 fn subvols_diverge(current: &str, default: &str) -> bool {
@@ -1836,6 +1836,7 @@ mod tests {
         assert!(subvols_diverge("/@/.snapshots/660/snapshot", "/@"));
         // normalização tolera a "/" inicial divergente
         assert!(!subvols_diverge("@", "/@"));
+        assert!(!subvols_diverge("/@", "@/"));
     }
 
     #[test]

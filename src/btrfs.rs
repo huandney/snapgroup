@@ -275,23 +275,34 @@ fn parse_all_subvolumes(listing: &str) -> Result<Vec<(u64, String)>> {
         .collect()
 }
 
-/// Ids dos subvolumes montados de `device`, pelo `subvolid=` das opções.
-pub fn mounted_subvol_ids(device: &str) -> Result<Vec<u64>> {
+/// Ids dos subvolumes montados do filesystem de `/`, pelo `subvolid=` das
+/// opções. Falha se nem o de `/` aparece: lista vazia diria "nada em uso".
+pub fn mounted_subvol_ids() -> Result<Vec<u64>> {
     let content = fs::read_to_string("/proc/self/mountinfo").context("ler /proc/self/mountinfo")?;
-    Ok(parse_mounted_subvol_ids(&content, device))
+    parse_mounted_subvol_ids(&content).context("o subvolume montado em / não aparece em /proc/self/mountinfo")
 }
 
-fn parse_mounted_subvol_ids(mountinfo: &str, device: &str) -> Vec<u64> {
-    mountinfo
+/// O filesystem é o `major:minor` da linha de `/` (a última: a de cima, se há
+/// montagens empilhadas), igual em todos os subvolumes dele. O nome do
+/// dispositivo não serve: o mesmo disco pode constar como `/dev/root`.
+fn parse_mounted_subvol_ids(mountinfo: &str) -> Option<Vec<u64>> {
+    let mounts: Vec<(&str, &str, Option<u64>)> = mountinfo
         .lines()
         .filter_map(|line| {
-            let mut tail = line.split_once(" - ")?.1.split_whitespace();
-            if tail.next() != Some("btrfs") || tail.next() != Some(device) {
+            let (head, tail) = line.split_once(" - ")?;
+            let mut head = head.split_whitespace().skip(2);
+            let (dev, target) = (head.next()?, head.nth(1)?);
+            let mut tail = tail.split_whitespace();
+            if tail.next() != Some("btrfs") {
                 return None;
             }
-            tail.next()?.split(',').find_map(|o| o.strip_prefix("subvolid="))?.parse().ok()
+            let id = tail.nth(1)?.split(',').find_map(|o| o.strip_prefix("subvolid=")).and_then(|id| id.parse().ok());
+            Some((dev, target, id))
         })
-        .collect()
+        .collect();
+    let (root_dev, _, root_id) = mounts.iter().rfind(|(_, target, _)| *target == "/")?;
+    (*root_id)?;
+    Some(mounts.iter().filter(|(dev, ..)| dev == root_dev).filter_map(|(.., id)| *id).collect())
 }
 
 /// Id (tree id) do subvolume que contém `path`, pelo ioctl `INO_LOOKUP`:
@@ -316,14 +327,26 @@ pub fn subvol_id(path: &Path) -> Result<u64> {
     Ok(args.treeid)
 }
 
-/// True se o path é um subvolume btrfs (não só diretório).
+/// True se o path é um subvolume btrfs (não só diretório): a raiz de todo
+/// subvolume tem o inode 256, a mesma conferência do `btrfs`. Direto no kernel,
+/// sem um processo por consulta que pudesse falhar e passar por "não é".
 pub fn is_subvolume(path: &Path) -> bool {
-    crate::proc::command("btrfs")
-        .args(["subvolume", "show"])
-        .arg(path)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    const SUBVOLUME_ROOT_INODE: u64 = 256;
+    if !fs::metadata(path).is_ok_and(|m| m.is_dir() && m.ino() == SUBVOLUME_ROOT_INODE) {
+        return false;
+    }
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut st = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: caminho C válido; statfs preenche a struct quando devolve 0.
+    if unsafe { libc::statfs(c_path.as_ptr(), st.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: inicializado acima.
+    unsafe { st.assume_init() }.f_type == libc::BTRFS_SUPER_MAGIC
 }
 
 /// Timestamp local formatado pra naming de backup.
@@ -447,6 +470,11 @@ mod tests {
         let mounts = "29 1 0:26 /@ / rw,noatime shared:1 - btrfs /dev/nvme0n1p4 rw,ssd,subvolid=5209,subvol=/@\n\
                       30 1 0:27 /@x /mnt rw shared:2 - btrfs /dev/sdb1 rw,subvolid=300,subvol=/@x\n\
                       31 1 0:28 / /tmp rw shared:3 - tmpfs tmpfs rw\n";
-        assert_eq!(super::parse_mounted_subvol_ids(mounts, "/dev/nvme0n1p4"), [5209]);
+        assert_eq!(super::parse_mounted_subvol_ids(mounts), Some(vec![5209]));
+        // O mesmo disco com outro nome, e um snapshot dele montado.
+        let renamed = "29 1 0:26 /@ / rw shared:1 - btrfs /dev/root rw,subvolid=5209,subvol=/@\n\
+                       30 1 0:26 /@/.snapshots/1/snapshot /mnt rw - btrfs /dev/nvme0n1p4 rw,subvolid=6001,subvol=/x\n";
+        assert_eq!(super::parse_mounted_subvol_ids(renamed), Some(vec![5209, 6001]));
+        assert_eq!(super::parse_mounted_subvol_ids("29 1 0:26 / / rw - overlay overlay rw\n"), None);
     }
 }

@@ -2310,8 +2310,7 @@ pub fn space() -> Result<()> {
     let device = btrfs::fs_device("/")?;
     let rescue = booted_from_snapshot()?;
     space_ui::print_reading();
-    let read = with_toplevel(|toplevel| space_targets(&device, toplevel))
-        .map(|targets| (targets, space::scan(Path::new(&device))));
+    let read = read_space(Path::new(&device));
     space_ui::clear_reading();
     let (targets, scanned) = read?;
     let plan = recommend(&targets, epoch_now()?);
@@ -2348,30 +2347,57 @@ pub fn space() -> Result<()> {
         return Ok(());
     }
     with_toplevel(|toplevel| {
-        let fresh = space_targets(&device, toplevel)?;
+        let fresh = space_targets(toplevel)?;
         // Sem a leitura, a tela tenta de novo em segundo plano.
-        let map = scanned.ok().filter(|_| fresh.all == targets.all);
+        let map = scanned.ok().filter(|map| map.is_recent() && map.matches(&fresh.all));
         space_clean(&device, toplevel, fresh, map)
     })
 }
 
+/// Lista e leitura do disco juntas: a leitura leva segundos e não depende da
+/// lista. Um subvolume criado ou apagado no meio (hook do pacman) deixa as duas
+/// diferentes: repete, e se não assentar os tamanhos ficam de fora.
+fn read_space(device: &Path) -> Result<(SpaceTargets, Result<space::SpaceMap>)> {
+    const ATTEMPTS: usize = 3;
+    let mut attempt = 1;
+    loop {
+        let (targets, scanned) = std::thread::scope(|scope| {
+            let scan = scope.spawn(|| space::scan(device));
+            let targets = with_toplevel(space_targets);
+            let scanned = scan.join().unwrap_or_else(|_| Err(anyhow::anyhow!("leitura dos metadados falhou")));
+            (targets, scanned)
+        });
+        let targets = targets?;
+        if !scanned.as_ref().is_ok_and(|map| !map.matches(&targets.all)) {
+            return Ok((targets, scanned));
+        }
+        if attempt == ATTEMPTS {
+            return Ok((targets, Err(anyhow::anyhow!("os subvolumes mudaram durante a leitura"))));
+        }
+        attempt += 1;
+        // A leitura vai direto no disco, e um delete recente só chega lá no
+        // próximo commit do btrfs.
+        wait_with_limit(btrfs_command(&["filesystem", "sync"], Path::new("/")), FREED_WAIT);
+    }
+}
+
 /// Boot por um snapshot (resgate) em que o Snapper não vê os checkpoints do
 /// root: cada grupo aparece só com `/home` e `/root`, e apagá-lo deixaria a
-/// metade do root para trás. O root que um restore deixou montado até o reboot
-/// também diverge do fstab, mas é o caso do gate de pending.
+/// metade do root para trás. Não depende do fstab, que pode não dizer o
+/// subvolume de `/`. O root que um restore deixou montado até o reboot também
+/// perdeu o `.snapshots`, mas é o caso do gate de pending.
 fn booted_from_snapshot() -> Result<bool> {
-    let Some(ctx) = boot::detect_rescue_boot()? else {
-        return Ok(false);
-    };
-    if pending_current_subvol(&ctx.current_subvol).is_some() {
+    if !root_checkpoints_hidden()? {
         return Ok(false);
     }
-    root_checkpoints_hidden()
+    // Sem conseguir ler o nome do root, vale o que se vê: escondidos.
+    let restored = btrfs::subvol_relative_path(Path::new("/")).is_ok_and(|live| pending_current_subvol(&live).is_some());
+    Ok(!restored)
 }
 
 /// O `.snapshots` aninhado não entra num snapshot: no lugar dele fica um
 /// diretório vazio. Montado pelo fstab (`@snapshots`), ele aparece inteiro, e
-/// num boot normal com o fstab escrito de outro jeito também.
+/// num boot normal ele está sempre lá.
 fn root_checkpoints_hidden() -> Result<bool> {
     let mut root_config = false;
     for cfg in snapper::list_configs()? {
@@ -2414,9 +2440,8 @@ impl SpaceTargets {
     }
 }
 
-fn space_targets(device: &str, toplevel: &Path) -> Result<SpaceTargets> {
-    let groups = group::list_groups()?;
-    let all_trashed = group::list_trashed_groups()?;
+fn space_targets(toplevel: &Path) -> Result<SpaceTargets> {
+    let (groups, all_trashed) = group::list_live_and_trashed()?;
     // Como na tela da lixeira: cada Regret leva junto as cópias escondidas.
     let trashed = with_hidden_duplicates(&dedup_trashed_regret_groups(&all_trashed), &all_trashed);
     let mut skipped = Vec::new();
@@ -2432,7 +2457,7 @@ fn space_targets(device: &str, toplevel: &Path) -> Result<SpaceTargets> {
     let (trashed, trashed_ids) = keep_readable(trashed, |g| group_subvol_ids(g, toplevel), name, &mut skipped);
     let (orphans, orphan_ids) =
         keep_readable(orphans, |o| orphan_subvol_ids(o, toplevel), |o| o.subvols.join(" "), &mut skipped);
-    let mounted: HashSet<u64> = btrfs::mounted_subvol_ids(device)?.into_iter().collect();
+    let mounted: HashSet<u64> = btrfs::mounted_subvol_ids()?.into_iter().collect();
     let subvols = btrfs::all_subvolumes(toplevel)?;
     // Um snapshot montado está em uso: conta como sistema.
     let mut claimed = mounted.clone();
