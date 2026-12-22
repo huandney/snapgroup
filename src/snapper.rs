@@ -16,6 +16,21 @@ pub struct Snapshot {
     pub userdata: Option<serde_json::Value>,
 }
 
+/// Um snapshot e o que só importa para quem o snapgroup não fez.
+#[derive(Deserialize)]
+pub struct Listed {
+    #[serde(flatten)]
+    pub snapshot: Snapshot,
+    /// O `pre` de que este `post` é o par.
+    #[serde(rename = "pre-number", default)]
+    pub pre_number: Option<u32>,
+    /// Montado como `/` agora ou no próximo boot (`snapper rollback`).
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub default: bool,
+}
+
 /// Auto-discover: snapgroup opera em todas as configs snapper que existirem.
 /// Adicionar suporte pra um novo subvolume = só rodar `snapper -c <nome> create-config`.
 pub fn list_configs() -> Result<Vec<String>> {
@@ -44,7 +59,7 @@ pub fn list_configs() -> Result<Vec<String>> {
         .collect()
 }
 
-pub fn list(config: &str) -> Result<Vec<Snapshot>> {
+pub fn list(config: &str) -> Result<Vec<Listed>> {
     let out = Command::new("snapper")
         .args(["--jsonout", "-c", config, "list"])
         .output()

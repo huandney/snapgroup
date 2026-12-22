@@ -10,10 +10,11 @@ use crate::ui::term::{
 use anyhow::{Context, Result};
 use console::{Key, Term, style};
 
-/// Não fixos que a recomendação deixa, os mais novos de cada fila (save e pacman).
+/// Não fixos que a recomendação deixa, no máximo, em cada fila (save e pacman).
 pub(crate) const KEEP_NEWEST: usize = 5;
-/// Idade a partir da qual um backup órfão é recomendado.
-pub(crate) const ORPHAN_DAYS: i64 = 30;
+/// Idade a partir da qual vale recomendar: backups órfãos, saves não fixos e o
+/// que o snap-pac deixou.
+pub(crate) const OLD_DAYS: i64 = 30;
 
 const BAR_MAX: usize = 72;
 const LABEL_COL: usize = 20;
@@ -31,6 +32,8 @@ pub(crate) enum Kind {
     Orphan,
     Auto,
     Fixed,
+    /// Do Snapper, sem marca do snapgroup: snap-pac e avulsos.
+    Snapper,
     Other,
     Metadata,
     /// De subvolumes já apagados, que o btrfs devolve aos poucos.
@@ -57,8 +60,12 @@ pub(crate) struct Report {
     pub total: u64,
     pub free: u64,
     pub slices: Vec<Slice>,
-    /// Lixeira, órfãos e não fixos que vale apagar, somados nessa ordem.
+    /// Lixeira, órfãos, não fixos e do Snapper que vale apagar, nessa ordem.
     pub recommended: Vec<Slice>,
+    /// Saves e checkpoints do pacman não fixos que a recomendação deixa.
+    pub kept: (usize, usize),
+    /// Fixos antigos fora da lixeira, e o que sairia a mais com eles.
+    pub old_fixed: (usize, u64),
     /// Fixos entre os recomendados: só os que já estão na lixeira.
     pub trashed_fixed: usize,
     /// Boot por um snapshot: nada é recomendado daqui.
@@ -169,8 +176,8 @@ impl Progress {
     }
 }
 
-pub(crate) fn print_deleted(trash: usize, orphans: usize, autos: usize, fixed: usize) {
-    let total = trash + orphans + autos + fixed;
+pub(crate) fn print_deleted(trash: usize, orphans: usize, autos: usize, fixed: usize, snapper: usize) {
+    let total = trash + orphans + autos + fixed + snapper;
     if total == 0 {
         return;
     }
@@ -186,6 +193,9 @@ pub(crate) fn print_deleted(trash: usize, orphans: usize, autos: usize, fixed: u
     }
     if fixed > 0 {
         parts.push(count_text(fixed, "fixo", "fixos"));
+    }
+    if snapper > 0 {
+        parts.push(format!("{snapper} do Snapper"));
     }
     result_section("Apagado");
     result(format_args!("{} {}", count_text(total, "item", "itens"), style(format!("· {}", parts.join(", "))).dim()));
@@ -301,7 +311,8 @@ fn label(kind: Kind) -> &'static str {
         Kind::Orphan => "backups órfãos",
         Kind::Auto => "não fixos",
         Kind::Fixed => "fixos",
-        Kind::Other => "outros snapshots",
+        Kind::Snapper => "outros do Snapper",
+        Kind::Other => "restos de restore",
         Kind::Metadata => "metadados",
         Kind::Freeing => "sendo liberado",
     }
@@ -315,7 +326,8 @@ fn detail(slice: &Slice) -> String {
         Kind::Trash | Kind::Auto | Kind::Fixed => format!("{n} checkpoints"),
         Kind::Orphan if n == 1 => "1 restore antigo".to_string(),
         Kind::Orphan => format!("{n} restores antigos"),
-        Kind::Other => format!("{n} do Snapper, snap-pac ou Regret"),
+        Kind::Snapper => format!("{n} que o snapgroup não fez"),
+        Kind::Other => format!("{n}, com o Regret"),
         Kind::Metadata => "reservados pelo btrfs".to_string(),
         Kind::Freeing => format!("{}, o btrfs termina sozinho", count_text(n, "subvolume", "subvolumes")),
     }
@@ -329,7 +341,8 @@ fn paint(text: &str, kind: Kind) -> String {
         Kind::Orphan => style(text).yellow().to_string(),
         Kind::Auto => style(text).cyan().to_string(),
         Kind::Fixed => style(text).color256(crate::ui::delete::FIXED_COLOR).to_string(),
-        Kind::Other => style(text).color256(140).to_string(),
+        Kind::Snapper => style(text).color256(crate::ui::delete::SNAPPER_COLOR).to_string(),
+        Kind::Other => style(text).color256(66).to_string(),
         Kind::Metadata => style(text).dim().to_string(),
         Kind::Freeing => style(text).green().to_string(),
     }
@@ -369,6 +382,7 @@ fn tag(kind: Kind) -> &'static str {
         Kind::Trash => "lixeira",
         Kind::Orphan => "órfão",
         Kind::Fixed => "fixo",
+        Kind::Snapper => "snapper",
         _ => "",
     }
 }
@@ -387,13 +401,15 @@ fn advice_lines(report: &Report, sized: bool, width: usize) -> Vec<String> {
     }
     let shown: Vec<&Slice> = report.recommended.iter().filter(|s| s.count > 0).collect();
     if shown.is_empty() {
-        let text = style("nada a apagar: o que resta é fixo ou recente").dim();
-        return vec![String::new(), format!("{PAGE_INDENT}{heading}  {text}")];
+        let text = style("nada a apagar: restam fixos, recentes e o último save").dim();
+        let mut out = vec![String::new(), format!("{PAGE_INDENT}{heading}  {text}")];
+        out.extend(old_fixed_line(report, sized, width));
+        return out;
     }
     if !sized {
         let mut out = vec![String::new(), format!("{PAGE_INDENT}{heading}  {}", style("sem os tamanhos").dim())];
         out.extend(shown.iter().map(|s| {
-            let text = format!("{:<LABEL_COL$}{}", label(s.kind), reason(s, report.trashed_fixed));
+            let text = format!("{:<LABEL_COL$}{}", label(s.kind), reason(s, report));
             format!("{CONTENT_INDENT}{} {}", paint("■", s.kind), ellipsize(&text, width.saturating_sub(2)))
         }));
         return out;
@@ -404,11 +420,27 @@ fn advice_lines(report: &Report, sized: bool, width: usize) -> Vec<String> {
         String::new(),
         format!("{PAGE_INDENT}{heading}  apagar libera {}{}", human_bytes(total), style(promise).dim()),
     ];
-    out.extend(shown.iter().map(|s| slice_line(s, reason(s, report.trashed_fixed), width)));
+    out.extend(shown.iter().map(|s| slice_line(s, reason(s, report), width)));
+    out.extend(old_fixed_line(report, sized, width));
     out
 }
 
-fn reason(slice: &Slice, trashed_fixed: usize) -> String {
+/// Os fixos nunca entram na recomendação, mas é bom saber quanto seguram.
+fn old_fixed_line(report: &Report, sized: bool, width: usize) -> Option<String> {
+    let (count, bytes) = report.old_fixed;
+    if count == 0 || !sized {
+        return None;
+    }
+    let text = format!(
+        "de fora: {} com mais de {OLD_DAYS} dias, {}; só saem se você marcar",
+        count_text(count, "fixo", "fixos"),
+        human_bytes(bytes)
+    );
+    Some(format!("{CONTENT_INDENT}{}", style(ellipsize(&text, width)).dim()))
+}
+
+fn reason(slice: &Slice, report: &Report) -> String {
+    let trashed_fixed = report.trashed_fixed;
     let n = slice.count;
     match slice.kind {
         Kind::Trash if trashed_fixed > 0 => format!(
@@ -417,8 +449,12 @@ fn reason(slice: &Slice, trashed_fixed: usize) -> String {
             count_text(trashed_fixed, "fixo", "fixos")
         ),
         Kind::Trash => count_text(n, "checkpoint já descartado", "checkpoints já descartados"),
-        Kind::Orphan => format!("{n} com mais de {ORPHAN_DAYS} dias"),
-        _ => format!("{}; ficam {KEEP_NEWEST} saves e {KEEP_NEWEST} pacman", count_text(n, "antigo", "antigos")),
+        Kind::Orphan => format!("{n} com mais de {OLD_DAYS} dias"),
+        Kind::Snapper => format!("{n} do snap-pac, mais de {OLD_DAYS} dias"),
+        _ => {
+            let (saves, pacman) = report.kept;
+            format!("{}; ficam {} e {pacman} pacman", count_text(n, "antigo", "antigos"), count_text(saves, "save", "saves"))
+        }
     }
 }
 
@@ -445,8 +481,9 @@ mod tests {
                 slice(Kind::Trash, 39, 9),
                 slice(Kind::Orphan, 21, 1),
                 slice(Kind::Auto, 96, 31),
+                slice(Kind::Snapper, 4, 55),
                 slice(Kind::Fixed, 108, 19),
-                slice(Kind::Other, 5, 2),
+                slice(Kind::Other, 1, 2),
                 slice(Kind::Metadata, 22, 0),
             ],
             items: vec![
@@ -458,7 +495,9 @@ mod tests {
                 item(Kind::Fixed, "sexto", 3),
                 item(Kind::Fixed, "vazio", 0),
             ],
-            recommended: vec![slice(Kind::Trash, 39, 9), slice(Kind::Orphan, 0, 0), slice(Kind::Auto, 84, 26)],
+            recommended: vec![slice(Kind::Trash, 39, 9), slice(Kind::Orphan, 0, 0), slice(Kind::Auto, 84, 26), slice(Kind::Snapper, 3, 51)],
+            kept: (1, 5),
+            old_fixed: (17, 101 * GIB),
             trashed_fixed: 0,
             rescue: false,
         }
@@ -537,9 +576,11 @@ mod tests {
     fn recommendation_gives_the_total_and_the_reasons() {
         let mut report = full_report();
         let text = plain(&report, 77).join("\n");
-        assert!(text.contains("▪ Recomendado  apagar libera 123.0 GiB, sem tocar nos fixos"), "{text}");
-        assert!(text.contains("9 checkpoints já descartados") && text.contains("26 antigos; ficam 5 saves e 5 pacman"));
-        assert!(!text.contains("com mais de 30 dias"));
+        assert!(text.contains("▪ Recomendado  apagar libera 126.0 GiB, sem tocar nos fixos"), "{text}");
+        assert!(text.contains("9 checkpoints já descartados") && text.contains("26 antigos; ficam 1 save e 5 pacman"));
+        assert!(text.contains("51 do snap-pac, mais de 30 dias"), "{text}");
+        assert!(text.contains("de fora: 17 fixos com mais de 30 dias, 101.0 GiB; só saem se você marcar"), "{text}");
+        assert!(!text.contains("0 com mais de 30 dias"));
         report.recommended.clear();
         assert!(plain(&report, 77).join("\n").contains("nada a apagar"));
     }
@@ -561,6 +602,8 @@ mod tests {
             slices: vec![slice(Kind::System, 40, 0), slice(Kind::Trash, 0, 0), slice(Kind::Metadata, 2, 0)],
             items: Vec::new(),
             recommended: vec![slice(Kind::Trash, 0, 0)],
+            kept: (0, 0),
+            old_fixed: (0, 0),
             trashed_fixed: 0,
             rescue: false,
         };

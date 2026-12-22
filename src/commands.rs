@@ -1798,13 +1798,16 @@ impl SpaceEstimator {
         let with_orphans = map.freed(&ids).data;
         ids.extend(self.ids_of(groups, Kind::Auto));
         let with_auto = map.freed(&ids).data;
+        ids.extend(self.ids_of(groups, Kind::Snapper));
+        let with_snapper = map.freed(&ids).data;
         ids.extend(self.ids_of(groups, Kind::Fixed));
         let all = map.freed(&ids);
         Estimate::Ready {
             trash,
             orphans: with_orphans.saturating_sub(trash),
             auto: with_auto.saturating_sub(with_orphans),
-            fixed: all.data.saturating_sub(with_auto),
+            snapper: with_snapper.saturating_sub(with_auto),
+            fixed: all.data.saturating_sub(with_snapper),
             metadata: all.metadata,
             scanned: map.stats.data_bytes,
         }
@@ -2285,7 +2288,12 @@ struct SpaceTargets {
     group_ids: SubvolIds,
     orphans: Vec<OrphanBackup>,
     orphan_ids: SubvolIds,
-    /// Snapshots sem checkpoint do snapg: o Regret e os avulsos do Snapper.
+    /// Do Snapper, sem marca do snapgroup: pares do snap-pac e avulsos.
+    snapper: Vec<Group>,
+    snapper_ids: SubvolIds,
+    /// O snap-pac ainda faz os snapshots do pacman, e limpa os dele.
+    snap_pac_runs: bool,
+    /// O resto: o Regret e o que as proteções tiraram dos órfãos.
     others: Vec<u64>,
     /// Em uso agora: nunca recomendados.
     mounted: HashSet<u64>,
@@ -2319,7 +2327,8 @@ pub fn space() -> Result<()> {
     // Medido de novo: durante a leitura o btrfs pode ter liberado espaço.
     let (total, free) = disk_bytes(Path::new("/")).context("ler o tamanho do disco")?;
     space_ui::print_disk(total, free);
-    let plan = recommend(&targets, epoch_now()?);
+    let now = epoch_now()?;
+    let plan = recommend(&targets, now);
     let freed = |ids: &[u64]| scanned.as_ref().map_or(0, |map| map.freed(ids).data);
     let trashed_fixed =
         plan.groups.iter().filter(|&&i| targets.trashed.get(i).is_some_and(|g| !group::is_auto(g))).count();
@@ -2328,6 +2337,8 @@ pub fn space() -> Result<()> {
         free,
         slices: Vec::new(),
         recommended: recommended_slices(&targets, &plan, freed),
+        kept: kept_autos(&targets, &plan),
+        old_fixed: old_fixed(&targets, &plan, now, freed),
         trashed_fixed,
         rescue,
         items: Vec::new(),
@@ -2451,12 +2462,12 @@ fn with_toplevel<T>(f: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
 impl SpaceTargets {
     /// Nada que o snapg saiba apagar.
     fn is_empty(&self) -> bool {
-        self.trashed.is_empty() && self.groups.is_empty() && self.orphans.is_empty()
+        self.trashed.is_empty() && self.groups.is_empty() && self.orphans.is_empty() && self.snapper.is_empty()
     }
 }
 
 fn space_targets(toplevel: &Path) -> Result<SpaceTargets> {
-    let (groups, all_trashed) = group::list_live_and_trashed()?;
+    let group::Listing { live: groups, trashed: all_trashed, foreign } = group::list_everything()?;
     // Como na tela da lixeira: cada Regret leva junto as cópias escondidas.
     let trashed = with_hidden_duplicates(&dedup_trashed_regret_groups(&all_trashed), &all_trashed);
     let mut skipped = Vec::new();
@@ -2472,14 +2483,40 @@ fn space_targets(toplevel: &Path) -> Result<SpaceTargets> {
     let (trashed, trashed_ids) = keep_readable(trashed, |g| group_subvol_ids(g, toplevel), name, &mut skipped);
     let (orphans, orphan_ids) =
         keep_readable(orphans, |o| orphan_subvol_ids(o, toplevel), |o| o.subvols.join(" "), &mut skipped);
+    let (snapper, snapper_ids) = keep_readable(foreign, foreign_subvol_ids, name, &mut skipped);
+    let snap_pac_runs = pacman_hooks::status(&pacman_hooks::Dirs::system_default()).snap_pac_runs();
     let mounted: HashSet<u64> = btrfs::mounted_subvol_ids()?.into_iter().collect();
     let subvols = btrfs::all_subvolumes(toplevel)?;
     // Um snapshot montado está em uso: conta como sistema.
     let mut claimed = mounted.clone();
-    claimed.extend([&group_ids, &orphan_ids, &trashed_ids].into_iter().flatten().flatten());
+    claimed.extend([&group_ids, &orphan_ids, &trashed_ids, &snapper_ids].into_iter().flatten().flatten());
     let others = other_snapshots(&subvols, &claimed);
     let all = subvols.iter().map(|(id, _)| *id).collect();
-    Ok(SpaceTargets { trashed, trashed_ids, groups, group_ids, orphans, orphan_ids, others, mounted, all, skipped })
+    Ok(SpaceTargets {
+        trashed,
+        trashed_ids,
+        groups,
+        group_ids,
+        orphans,
+        orphan_ids,
+        snapper,
+        snapper_ids,
+        snap_pac_runs,
+        others,
+        mounted,
+        all,
+        skipped,
+    })
+}
+
+fn foreign_subvol_ids(g: &Group) -> Result<Vec<u64>> {
+    g.members
+        .iter()
+        .map(|m| {
+            let base = snapper::config_subvolume(&m.config)?;
+            btrfs::subvol_id(&Path::new(&base).join(format!(".snapshots/{}/snapshot", m.snapshot.number)))
+        })
+        .collect()
 }
 
 /// Os itens com todos os tree ids lidos, e os ids. Um que falhe vai inteiro para
@@ -2504,25 +2541,42 @@ fn keep_readable<T>(
 }
 
 /// O que o `space` recomenda apagar: a lixeira inteira, os órfãos com mais de
-/// `ORPHAN_DAYS` dias e os não fixos além dos `KEEP_NEWEST` mais novos de cada
-/// fila: como na retenção, uma rajada do pacman não empurra os saves. Fixos fora
-/// da lixeira, Regret, órfãos sem data e o que está montado ficam. Índices do plano: os
-/// grupos da lixeira primeiro, depois `groups` (ver `Mode::Space`).
+/// `OLD_DAYS` dias, os não fixos além dos `KEEP_NEWEST` mais novos de cada fila
+/// (como na retenção, uma rajada do pacman não empurra os saves), os saves não
+/// fixos com mais de `OLD_DAYS` dias, menos o último, e o que o snap-pac deixou
+/// há mais de `OLD_DAYS` dias, se ele não roda mais. Fixos fora da lixeira,
+/// Regret, avulsos do Snapper, órfãos sem data e o que está montado ficam.
+/// Índices do plano: os grupos da lixeira, depois `groups`, depois `snapper`
+/// (ver `Mode::Space`).
 fn recommend(t: &SpaceTargets, now: i64) -> DeletePlan {
     let unused = |ids: &[u64]| !ids.iter().any(|id| t.mounted.contains(id));
-    let oldest_kept = now - space_ui::ORPHAN_DAYS * 86_400;
+    let oldest_kept = now - space_ui::OLD_DAYS * 86_400;
     let mut groups: Vec<usize> = (0..t.trashed.len()).filter(|&i| unused(&t.trashed_ids[i])).collect();
     let mut autos: Vec<usize> = (0..t.groups.len()).filter(|&i| group::is_auto(&t.groups[i])).collect();
     // O id é o instante do save: o mais novo primeiro, sem depender da lista.
     autos.sort_by_key(|&i| std::cmp::Reverse(t.groups[i].id));
     let (pacman, saves): (Vec<usize>, Vec<usize>) = autos.into_iter().partition(|&i| group::is_pacman(&t.groups[i]));
-    let mut old: Vec<usize> = [pacman, saves]
+    let stale_save = |&(place, i): &(usize, usize)| {
+        place >= space_ui::KEEP_NEWEST || (place > 0 && t.groups[i].id < oldest_kept)
+    };
+    let mut old: Vec<usize> = pacman
         .into_iter()
-        .flat_map(|queue| queue.into_iter().skip(space_ui::KEEP_NEWEST))
+        .skip(space_ui::KEEP_NEWEST)
+        .chain(saves.into_iter().enumerate().filter(stale_save).map(|(_, i)| i))
         .filter(|&i| unused(&t.group_ids[i]))
         .collect();
     old.sort_unstable();
     groups.extend(old.into_iter().map(|i| t.trashed.len() + i));
+    // A data mais nova do par: um `post` recente segura os dois.
+    let left_behind = |g: &Group| {
+        group::is_snap_pac(g)
+            && g.members.iter().all(|m| orphan::snapper_epoch(&m.snapshot.date).is_some_and(|epoch| epoch < oldest_kept))
+    };
+    if !t.snap_pac_runs {
+        let first = t.trashed.len() + t.groups.len();
+        let old = (0..t.snapper.len()).filter(|&i| left_behind(&t.snapper[i]) && unused(&t.snapper_ids[i]));
+        groups.extend(old.map(|i| first + i));
+    }
     let orphans = (0..t.orphans.len())
         .filter(|&i| t.orphans[i].backed_up.is_some_and(|epoch| epoch < oldest_kept) && unused(&t.orphan_ids[i]))
         .collect();
@@ -2532,15 +2586,48 @@ fn recommend(t: &SpaceTargets, now: i64) -> DeletePlan {
 /// O que cada tipo do plano libera, cada um sobre os anteriores.
 fn recommended_slices(t: &SpaceTargets, plan: &DeletePlan, freed: impl Fn(&[u64]) -> u64) -> Vec<Slice> {
     let split = plan.groups.partition_point(|&i| i < t.trashed.len());
-    let (trashed, autos) = plan.groups.split_at(split);
+    let (trashed, rest) = plan.groups.split_at(split);
+    let first_snapper = t.trashed.len() + t.groups.len();
+    let (autos, snapper) = rest.split_at(rest.partition_point(|&i| i < first_snapper));
     accumulate(
         [
             (Kind::Trash, trashed.iter().map(|&i| &t.trashed_ids[i]).collect()),
             (Kind::Orphan, plan.orphans.iter().map(|&i| &t.orphan_ids[i]).collect()),
             (Kind::Auto, autos.iter().map(|&i| &t.group_ids[i - t.trashed.len()]).collect()),
+            (Kind::Snapper, snapper.iter().map(|&i| &t.snapper_ids[i - first_snapper]).collect()),
         ],
         freed,
     )
+}
+
+/// Os saves e os do pacman não fixos que `plan` deixa.
+fn kept_autos(t: &SpaceTargets, plan: &DeletePlan) -> (usize, usize) {
+    let kept = t.groups.iter().enumerate().filter(|(i, g)| group::is_auto(g) && !plan.groups.contains(&(t.trashed.len() + i)));
+    let (pacman, saves): (Vec<_>, Vec<_>) = kept.partition(|(_, g)| group::is_pacman(g));
+    (saves.len(), pacman.len())
+}
+
+/// Fixos fora da lixeira com mais de `OLD_DAYS` dias, e o que eles liberam a
+/// mais depois do plano.
+fn old_fixed(t: &SpaceTargets, plan: &DeletePlan, now: i64, freed: impl Fn(&[u64]) -> u64) -> (usize, u64) {
+    let oldest_kept = now - space_ui::OLD_DAYS * 86_400;
+    let old = t.groups.iter().zip(&t.group_ids).filter(|(g, _)| !group::is_auto(g) && g.id < oldest_kept);
+    let old: Vec<&Vec<u64>> = old.map(|(_, ids)| ids).collect();
+    let all: Vec<&Vec<u64>> = t.trashed_ids.iter().chain(&t.group_ids).chain(&t.snapper_ids).collect();
+    let mut ids: Vec<u64> = plan.groups.iter().flat_map(|&i| all[i].iter().copied()).collect();
+    ids.extend(plan.orphans.iter().flat_map(|&i| t.orphan_ids[i].iter().copied()));
+    let before = freed(&ids);
+    ids.extend(old.iter().copied().flatten());
+    (old.len(), freed(&ids) - before)
+}
+
+/// O snapshot do Snapper como a lista o mostra: a pasta no nome, e quem o fez.
+fn describe_foreign(g: &mut Group) -> &'static str {
+    let origin = if group::is_snap_pac(g) { "snap-pac" } else { "Snapper" };
+    let first = &mut g.members[0];
+    let base = snapper::config_subvolume(&first.config).unwrap_or_else(|_| first.config.clone());
+    first.snapshot.description = format!("{base}  {}", first.snapshot.description.trim());
+    origin
 }
 
 /// Confirmação dos recomendados, ou lista → revisão, e apaga de vez.
@@ -2556,9 +2643,18 @@ fn space_clean(
     let prune_days = config::load().trash_prune_days;
     let purge_due: Vec<delete_ui::PurgeDue> =
         t.trashed.iter().map(|g| crate::ui::trash::purge_due(g, prune_days)).collect();
-    let groups: Vec<Group> = t.trashed.into_iter().chain(t.groups).collect();
+    let mut groups: Vec<Group> = t.trashed.into_iter().chain(t.groups).collect();
+    let mut kernel_labels = group::kernel_labels(&groups, toplevel);
+    let mut origins = pacman_log::origin_labels(&groups);
     let mut kinds = vec![Kind::Trash; trashed];
     kinds.extend(groups[trashed..].iter().map(checkpoint_kind));
+    let snapper = t.snapper.len();
+    for mut g in t.snapper {
+        origins.insert(g.id, describe_foreign(&mut g).to_string());
+        kernel_labels.insert(g.id, "—".to_string());
+        kinds.push(Kind::Snapper);
+        groups.push(g);
+    }
     // Subvolume novo ou apagado desde a leitura: lê de novo, em segundo plano.
     let scan = map.is_none().then(|| {
         let device = PathBuf::from(device);
@@ -2567,16 +2663,16 @@ fn space_clean(
     let mut estimator = SpaceEstimator {
         scan,
         map: map.map(Ok),
-        group_ids: t.trashed_ids.into_iter().chain(t.group_ids).collect(),
+        group_ids: t.trashed_ids.into_iter().chain(t.group_ids).chain(t.snapper_ids).collect(),
         orphan_ids: t.orphan_ids,
         kinds,
     };
     let ctx = DeleteContext {
         groups: &groups,
-        kernel_labels: &group::kernel_labels(&groups, toplevel),
-        origins: &pacman_log::origin_labels(&groups),
+        kernel_labels: &kernel_labels,
+        origins: &origins,
         orphans: &t.orphans,
-        mode: delete_ui::Mode::Space { trashed },
+        mode: delete_ui::Mode::Space { trashed, snapper },
         purge_due: &purge_due,
         recommended: Some(&plan),
     };
@@ -2602,7 +2698,7 @@ fn space_clean(
     );
     progress.finish();
     let count = |kind| done.groups.iter().filter(|&&i| estimator.kinds[i] == kind).count();
-    space_ui::print_deleted(count(Kind::Trash), done.orphans.len(), count(Kind::Auto), count(Kind::Fixed));
+    space_ui::print_deleted(count(Kind::Trash), done.orphans.len(), count(Kind::Auto), count(Kind::Fixed), count(Kind::Snapper));
     if done.subvolumes > 0 {
         report_freed(free_before, predicted.filter(|_| done.error.is_none()), false);
     }
@@ -2704,6 +2800,8 @@ fn space_slices(t: &SpaceTargets, disk: &DiskUse, freed: impl Fn(&[u64]) -> u64)
             (Kind::Trash, t.trashed_ids.iter().collect()),
             (Kind::Orphan, t.orphan_ids.iter().collect()),
             (Kind::Auto, by_auto(true)),
+            // Antes dos fixos: o que os dois dividem só sai com os fixos.
+            (Kind::Snapper, t.snapper_ids.iter().collect()),
             (Kind::Fixed, by_auto(false)),
             (Kind::Other, others.iter().collect()),
         ],
@@ -2753,6 +2851,7 @@ fn space_items(t: &SpaceTargets, freed: impl Fn(&[u64]) -> u64) -> Vec<Item> {
         checkpoint(g, ids, checkpoint_kind(g))
     }));
     items.extend(t.trashed.iter().zip(&t.trashed_ids).map(|(g, ids)| checkpoint(g, ids, Kind::Trash)));
+    items.extend(t.snapper.iter().zip(&t.snapper_ids).map(|(g, ids)| checkpoint(g, ids, Kind::Snapper)));
     items.extend(t.orphans.iter().zip(&t.orphan_ids).map(|(o, ids)| Item {
         kind: Kind::Orphan,
         name: o.bases.join(" "),
@@ -3104,18 +3203,21 @@ mod tests {
             group_ids: vec![vec![2], vec![3]],
             orphans: Vec::new(),
             orphan_ids: Vec::new(),
+            snapper: vec![space_group(-1, "0")],
+            snapper_ids: vec![vec![5]],
+            snap_pac_runs: false,
             others: vec![4],
             mounted: HashSet::new(),
             all: BTreeSet::new(),
             skipped: Vec::new(),
         };
         // Extents: (quem os alcança, bytes). O sistema atual é o 9.
-        let extents: [(&[u64], u64); 6] =
-            [(&[1], 10), (&[1, 2], 7), (&[2, 3], 20), (&[3], 5), (&[4], 3), (&[3, 9], 50)];
+        let extents: [(&[u64], u64); 8] =
+            [(&[1], 10), (&[1, 2], 7), (&[2, 3], 20), (&[3], 5), (&[5], 1), (&[3, 5], 4), (&[4, 5], 2), (&[3, 9], 50)];
         let freed = |ids: &[u64]| -> u64 {
             extents.iter().filter(|(owners, _)| owners.iter().all(|o| ids.contains(o))).map(|(_, b)| b).sum()
         };
-        let mut disk = DiskUse { used: 105, data: 95, reserved: 10, dying: 0 };
+        let mut disk = DiskUse { used: 109, data: 99, reserved: 10, dying: 0 };
         let slices = space_slices(&targets, &disk, freed);
         let got: Vec<(Kind, u64, usize)> = slices.iter().map(|s| (s.kind, s.bytes, s.count)).collect();
         assert_eq!(
@@ -3125,23 +3227,24 @@ mod tests {
                 (Kind::Trash, 10, 1),
                 (Kind::Orphan, 0, 0),
                 (Kind::Auto, 7, 1),
-                (Kind::Fixed, 25, 1),
-                (Kind::Other, 3, 1),
+                (Kind::Snapper, 1, 1),
+                (Kind::Fixed, 29, 1),
+                (Kind::Other, 2, 1),
                 (Kind::Metadata, 10, 0),
             ]
         );
-        assert_eq!(slices.iter().map(|s| s.bytes).sum::<u64>(), 105);
+        assert_eq!(slices.iter().map(|s| s.bytes).sum::<u64>(), 109);
 
         // Apagados que o btrfs ainda segura: fora dos metadados, e a soma fecha.
-        disk.used = 135;
+        disk.used = 139;
         disk.dying = 4;
         let slices = space_slices(&targets, &disk, freed);
-        let tail: Vec<(Kind, u64, usize)> = slices[6..].iter().map(|s| (s.kind, s.bytes, s.count)).collect();
+        let tail: Vec<(Kind, u64, usize)> = slices[7..].iter().map(|s| (s.kind, s.bytes, s.count)).collect();
         assert_eq!(tail, [(Kind::Metadata, 10, 0), (Kind::Freeing, 30, 4)]);
-        assert_eq!(slices.iter().map(|s| s.bytes).sum::<u64>(), 135);
+        assert_eq!(slices.iter().map(|s| s.bytes).sum::<u64>(), 139);
 
         let items: Vec<(Kind, u64)> = space_items(&targets, freed).iter().map(|i| (i.kind, i.bytes)).collect();
-        assert_eq!(items, [(Kind::Auto, 0), (Kind::Fixed, 5), (Kind::Trash, 10)]);
+        assert_eq!(items, [(Kind::Auto, 0), (Kind::Fixed, 5), (Kind::Trash, 10), (Kind::Snapper, 1)]);
     }
 
     fn old_orphan(backed_up: Option<i64>) -> crate::orphan::OrphanBackup {
@@ -3154,18 +3257,24 @@ mod tests {
         }
     }
 
+    /// Base dos ids (o instante do save) dos vivos: 10 dias antes do dia 100.
+    const RECENT: i64 = 90 * 86_400;
+
     /// Lixeira 1 e 2; vivos do mais novo ao mais antigo, com um fixo no meio.
     fn cleanable() -> SpaceTargets {
         let day = 86_400;
         let groups: Vec<Group> =
-            (0..9).map(|n| space_group(100 - n, if n == 6 { "0" } else { "1" })).collect();
+            (0..9).map(|n| space_group(RECENT + 100 - n, if n == 6 { "0" } else { "1" })).collect();
         SpaceTargets {
             trashed: vec![space_group(1, "0"), space_group(2, "1")],
             trashed_ids: vec![vec![1], vec![2]],
-            group_ids: groups.iter().map(|g| vec![g.id as u64]).collect(),
+            group_ids: groups.iter().map(|g| vec![(g.id - RECENT) as u64]).collect(),
             groups,
             orphans: vec![old_orphan(Some(9 * day)), old_orphan(Some(80 * day)), old_orphan(None)],
             orphan_ids: vec![vec![21], vec![22], vec![23]],
+            snapper: Vec::new(),
+            snapper_ids: Vec::new(),
+            snap_pac_runs: false,
             others: vec![30],
             mounted: HashSet::new(),
             all: BTreeSet::new(),
@@ -3185,7 +3294,7 @@ mod tests {
             .iter()
             .map(|s| (s.kind, s.bytes, s.count))
             .collect();
-        assert_eq!(counts, [(Kind::Trash, 2, 2), (Kind::Orphan, 1, 1), (Kind::Auto, 3, 3)]);
+        assert_eq!(counts, [(Kind::Trash, 2, 2), (Kind::Orphan, 1, 1), (Kind::Auto, 3, 3), (Kind::Snapper, 0, 0)]);
     }
 
     #[test]
@@ -3198,6 +3307,59 @@ mod tests {
         }
         let plan = recommend(&targets, 100 * 86_400);
         assert_eq!(plan.groups, [0, 1, 2 + 5]);
+    }
+
+    #[test]
+    fn old_saves_leave_except_the_last_one() {
+        let mut targets = cleanable();
+        for g in &mut targets.groups {
+            g.id -= 40 * 86_400;
+        }
+        let now = 100 * 86_400;
+        let plan = recommend(&targets, now);
+        // Todos com 50 dias: fica o save mais novo (0) e o fixo (6).
+        assert_eq!(plan.groups, [0, 1, 3, 4, 5, 6, 7, 9, 10]);
+        assert_eq!(super::kept_autos(&targets, &plan), (1, 0));
+        // O fixo antigo só é contado, com o que sairia além do plano.
+        assert_eq!(super::old_fixed(&targets, &plan, now, |ids| ids.len() as u64), (1, 1));
+        // Do pacman, a idade não conta: ficam os 5 mais novos.
+        for g in &mut targets.groups {
+            g.members[0].snapshot.userdata.as_mut().unwrap()["snapgroup-trigger"] = json!("pacman");
+        }
+        assert_eq!(recommend(&targets, now).groups, [0, 1, 2 + 5, 2 + 7, 2 + 8]);
+    }
+
+    #[test]
+    fn only_old_snap_pac_leftovers_are_recommended() {
+        let foreign = |kinds: &[&str], cleanup: &str, date: &str| {
+            let members = kinds.iter().map(|kind| {
+                let mut member = space_group(1, "0").members.remove(0);
+                member.snapshot.kind = kind.to_string();
+                member.snapshot.cleanup = cleanup.to_string();
+                member.snapshot.date = date.to_string();
+                member.snapshot.userdata = None;
+                member
+            });
+            Group { id: -1, members: members.collect() }
+        };
+        let mut targets = cleanable();
+        targets.snapper = vec![
+            foreign(&["pre", "post"], "number", "1970-01-10 10:00:00"),
+            foreign(&["pre", "post"], "number", "1970-04-05 10:00:00"), // recente
+            foreign(&["single"], "", "1970-01-10 10:00:00"),            // avulso
+            foreign(&["single"], "number", "1970-01-10 10:00:00"),      // avulso
+            foreign(&["pre"], "number", "sem data"),
+            foreign(&["pre"], "number", "1970-01-10 10:00:00"), // montado
+        ];
+        targets.snapper_ids = (40..46).map(|id| vec![id]).collect();
+        targets.mounted = HashSet::from([45]);
+        let now = 100 * 86_400;
+        let plan = recommend(&targets, now);
+        assert_eq!(plan.groups[5..], [2 + 9]);
+        let slices = recommended_slices(&targets, &plan, |ids| ids.len() as u64);
+        assert_eq!((slices[3].kind, slices[3].count), (Kind::Snapper, 1));
+        targets.snap_pac_runs = true;
+        assert_eq!(recommend(&targets, now).groups.len(), 5);
     }
 
     #[test]
@@ -3224,7 +3386,7 @@ mod tests {
         targets.groups.reverse();
         targets.group_ids.reverse();
         let plan = recommend(&targets, 100 * 86_400);
-        let ids: Vec<i64> = plan.groups[2..].iter().map(|&i| targets.groups[i - 2].id).collect();
+        let ids: Vec<i64> = plan.groups[2..].iter().map(|&i| targets.groups[i - 2].id - RECENT).collect();
         assert_eq!(ids, [92, 93, 95]);
     }
 

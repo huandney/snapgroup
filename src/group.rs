@@ -1,4 +1,4 @@
-use crate::snapper::{self, Snapshot};
+use crate::snapper::{self, Listed, Snapshot};
 use crate::{boot, rollback};
 use anyhow::Result;
 use std::collections::HashMap;
@@ -217,22 +217,78 @@ pub fn list_trashed_groups() -> Result<Vec<Group>> {
     Ok(scan_all_groups()?.into_iter().filter(is_trashed).collect())
 }
 
-/// Vivos e da lixeira numa leitura só do Snapper.
-pub fn list_live_and_trashed() -> Result<(Vec<Group>, Vec<Group>)> {
-    Ok(scan_all_groups()?.into_iter().partition(|g| !is_trashed(g)))
+/// Tudo que o Snapper tem, numa leitura só.
+pub struct Listing {
+    pub live: Vec<Group>,
+    pub trashed: Vec<Group>,
+    /// Os que o snapgroup não fez (ver `foreign_groups`).
+    pub foreign: Vec<Group>,
+}
+
+pub fn list_everything() -> Result<Listing> {
+    let (groups, others) = scan_all()?;
+    let (live, trashed) = groups.into_iter().partition(|g| !is_trashed(g));
+    Ok(Listing { live, trashed, foreign: foreign_groups(others) })
+}
+
+/// Snapshots do Snapper sem marca do snapgroup, do mais novo ao mais antigo: um
+/// `pre` e o `post` dele saem juntos, os outros sozinhos. O `0` (o sistema) e o
+/// que está em uso ou marcado para o próximo boot ficam de fora. O id, negativo,
+/// só separa os itens entre si.
+fn foreign_groups(others: Vec<Ungrouped>) -> Vec<Group> {
+    let mut items: Vec<(Option<u32>, Vec<Member>)> = Vec::new();
+    for (config, listed) in others {
+        if listed.snapshot.number == 0 || listed.active || listed.default || has_own_mark(&listed.snapshot) {
+            continue;
+        }
+        let pre = listed.pre_number.filter(|_| listed.snapshot.kind == "post");
+        items.push((pre, vec![Member { config, snapshot: listed.snapshot }]));
+    }
+    let (posts, mut items): (Vec<_>, Vec<_>) = items.into_iter().partition(|(pre, _)| pre.is_some());
+    for (pre, post) in posts {
+        let pair = items.iter_mut().find(|(_, members)| {
+            let first = &members[0];
+            first.config == post[0].config && first.snapshot.kind == "pre" && Some(first.snapshot.number) == pre
+        });
+        match pair {
+            Some((_, members)) => members.extend(post),
+            None => items.push((None, post)),
+        }
+    }
+    items.sort_by(|(_, a), (_, b)| b[0].snapshot.date.cmp(&a[0].snapshot.date));
+    items.into_iter().zip(1..).map(|((_, members), n)| Group { id: -n, members }).collect()
+}
+
+/// Qualquer marca nossa, mesmo com o id ilegível: não é de outro programa.
+fn has_own_mark(s: &Snapshot) -> bool {
+    s.userdata.as_ref().and_then(|u| u.as_object()).is_some_and(|u| u.keys().any(|key| key.starts_with("snapgroup")))
+}
+
+/// O que o snap-pac deixa: `pre` e `post` sob o cleanup `number`.
+pub fn is_snap_pac(group: &Group) -> bool {
+    group.members.iter().all(|m| m.snapshot.kind != "single" && m.snapshot.cleanup == "number")
 }
 
 fn scan_all_groups() -> Result<Vec<Group>> {
+    Ok(scan_all()?.0)
+}
+
+/// Snapshot sem grupo e a config dele.
+type Ungrouped = (String, Listed);
+
+fn scan_all() -> Result<(Vec<Group>, Vec<Ungrouped>)> {
     let configs = snapper::list_configs()?;
     let mut by_id: HashMap<GroupId, Vec<Member>> = HashMap::new();
+    let mut others = Vec::new();
     for cfg in &configs {
-        for snap in snapper::list(cfg)? {
-            let Some(id) = extract_id(&snap) else {
+        for listed in snapper::list(cfg)? {
+            let Some(id) = extract_id(&listed.snapshot) else {
+                others.push((cfg.clone(), listed));
                 continue;
             };
             by_id.entry(id).or_default().push(Member {
                 config: cfg.clone(),
-                snapshot: snap,
+                snapshot: listed.snapshot,
             });
         }
     }
@@ -246,7 +302,7 @@ fn scan_all_groups() -> Result<Vec<Group>> {
         .collect();
     // Mais recente primeiro (epoch decrescente).
     groups.sort_by_key(|g| std::cmp::Reverse(g.id));
-    Ok(groups)
+    Ok((groups, others))
 }
 
 pub fn kernel_labels(groups: &[Group], toplevel: &Path) -> HashMap<GroupId, String> {
@@ -348,6 +404,32 @@ mod tests {
         ];
         // Os 2 automáticos mais novos (5, 3) ficam; só o 2 sai. Fixos ficam.
         assert_eq!(pruned_ids(&g, 2), vec![2]);
+    }
+
+    #[test]
+    fn foreign_snapshots_pair_up_and_skip_ours_and_the_ones_in_use() {
+        let listed = |config: &str, value: Value| {
+            let mut full = json!({"user": "root", "description": "", "cleanup": "", "userdata": null, "date": "2026-11-01 10:00:00", "type": "single"});
+            full.as_object_mut().unwrap().extend(value.as_object().unwrap().clone());
+            (config.to_string(), serde_json::from_value::<crate::snapper::Listed>(full).unwrap())
+        };
+        let groups = super::foreign_groups(vec![
+            listed("root", json!({"number": 0})),
+            listed("root", json!({"number": 5, "type": "pre", "pre-number": null, "cleanup": "number"})),
+            listed("root", json!({"number": 6, "type": "post", "pre-number": 5, "cleanup": "number"})),
+            listed("root", json!({"number": 7, "active": true})),
+            listed("root", json!({"number": 8, "default": true})),
+            listed("root", json!({"number": 9, "userdata": {"snapgroup-id": "estragado"}})),
+            // Mesmo número de `pre`, em outra config: não é o par.
+            listed("home", json!({"number": 6, "type": "post", "pre-number": 5, "cleanup": "number"})),
+            listed("home", json!({"number": 7, "date": "2026-12-01 10:00:00"})),
+        ]);
+        let got: Vec<(i64, &str, Vec<u32>)> = groups
+            .iter()
+            .map(|g| (g.id, g.members[0].config.as_str(), g.members.iter().map(|m| m.snapshot.number).collect()))
+            .collect();
+        assert_eq!(got, [(-1, "home", vec![7]), (-2, "root", vec![5, 6]), (-3, "home", vec![6])]);
+        assert_eq!(groups.iter().map(super::is_snap_pac).collect::<Vec<_>>(), [false, true, true]);
     }
 
     #[test]

@@ -155,6 +155,14 @@ fn label_epoch(label: &str) -> Option<i64> {
 
 /// `YYYY-MM-DD`. Sem a conferência, `20-12-2026` viraria o ano 20, e o `mktime`
 /// aceitaria: um backup de ontem passaria por antigo.
+/// Instante de uma data do Snapper, `YYYY-MM-DD HH:MM:SS` na hora local.
+pub fn snapper_epoch(date: &str) -> Option<i64> {
+    let (day, time) = date.split_once([' ', 'T'])?;
+    let (y, m, d) = parse_date(day)?;
+    let (hh, mm, ss) = parse_time(time)?;
+    local_epoch(y, m, d, hh, mm, ss)
+}
+
 fn parse_date(date: &str) -> Option<(i64, i64, i64)> {
     let mut d = date.split('-').map(|v| v.parse::<i64>().ok());
     let parsed = (d.next()??, d.next()??, d.next()??);
