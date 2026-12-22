@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Delete and trash
 - **Fix**: Booted from a snapshot, `snapg delete` and `snapg trash` refuse and ask for a reboot into the normal system, and the cleanups that run on their own (retention and the purge of expired trash, in `save`, `delete` and the pacman hook) wait for the next run there. Snapper does not see the root checkpoints from a snapshot boot, so deleting removed only the `/home` and `/root` part of each one, and the checkpoint could no longer restore the whole system. Where `/.snapshots` is its own mounted subvolume, Snapper sees them all and nothing is refused.
 - **Fix**: `snapg trash` now handles a restore still waiting for the reboot as `snapg delete` does, offering to finish or cancel it, and `snapg space` points to `snapg doctor`.
+- **Refine**: The space a selection frees shows about 1 s sooner in `snapg delete` and `snapg trash` (7.1 s to 6.2 s on a disk with 493 subvolumes): the same exact reading, with a cheaper sum.
+- **Fix**: An orphan backup no longer depends on a `btrfs` process answering to be listed. A failed call read as "not a subvolume", and the backup was left out without a word.
 
 ## [0.16.0-beta] - 2026-11-21
 > Commits: `6b697a7`, `00713fa`, `b609bca`, `90853d8`, `f141181`

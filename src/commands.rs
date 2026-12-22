@@ -2310,10 +2310,15 @@ pub fn space() -> Result<()> {
     let device = btrfs::fs_device("/")?;
     let rescue = booted_from_snapshot()?;
     space_ui::print_reading();
-    let read = with_toplevel(|toplevel| space_targets(&device, toplevel))
-        .map(|targets| (targets, space::scan(Path::new(&device))));
+    // Juntas: a leitura do disco leva segundos e não depende da lista.
+    let (targets, scanned) = std::thread::scope(|scope| {
+        let scan = scope.spawn(|| space::scan(Path::new(&device)));
+        let targets = with_toplevel(|toplevel| space_targets(&device, toplevel));
+        let scanned = scan.join().unwrap_or_else(|_| Err(anyhow::anyhow!("leitura dos metadados falhou")));
+        (targets, scanned)
+    });
     space_ui::clear_reading();
-    let (targets, scanned) = read?;
+    let targets = targets?;
     let plan = recommend(&targets, epoch_now()?);
     let freed = |ids: &[u64]| scanned.as_ref().map_or(0, |map| map.freed(ids).data);
     let trashed_fixed =
@@ -2415,8 +2420,7 @@ impl SpaceTargets {
 }
 
 fn space_targets(device: &str, toplevel: &Path) -> Result<SpaceTargets> {
-    let groups = group::list_groups()?;
-    let all_trashed = group::list_trashed_groups()?;
+    let (groups, all_trashed) = group::list_live_and_trashed()?;
     // Como na tela da lixeira: cada Regret leva junto as cópias escondidas.
     let trashed = with_hidden_duplicates(&dedup_trashed_regret_groups(&all_trashed), &all_trashed);
     let mut skipped = Vec::new();

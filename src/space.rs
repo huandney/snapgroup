@@ -17,6 +17,7 @@ use anyhow::{Result, bail};
 use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
 use std::collections::HashMap;
 use std::fmt;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
@@ -54,6 +55,35 @@ const FILE_EXTENT_INLINE: u8 = 0;
 const THREADS: usize = 32;
 const BATCH: usize = 32 * 1024;
 const ATTEMPTS: usize = 3;
+/// Mapas com chave de endereço ou índice: são milhões de consultas, e o hash
+/// padrão, feito para chave que vem de fora, custa mais que o resto da conta.
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<MixHasher>>;
+
+#[derive(Default)]
+struct MixHasher(u64);
+
+impl Hasher for MixHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(u64::from(byte));
+        }
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.write_u64(u64::from(value));
+    }
+
+    /// Os endereços são múltiplos de 4 KiB: o xor traz os bits altos, onde a
+    /// multiplicação espalha, para os baixos, que escolhem a posição.
+    fn write_u64(&mut self, value: u64) {
+        let mixed = (self.0.rotate_left(5) ^ value).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = mixed ^ (mixed >> 32);
+    }
+}
 
 /// Bloco que não bate com o que o ponteiro prometia: o btrfs reaproveitou o
 /// endereço depois de um commit durante a leitura. A varredura recomeça.
@@ -145,7 +175,7 @@ fn scan_once(device: &Path) -> Result<SpaceMap> {
     let words = live.len().div_ceil(64).max(1);
     let mut sets = Interner::new(words);
     let mut root_index = HashMap::new();
-    let mut by_level: Vec<HashMap<u64, Pending>> = (0..8).map(|_| HashMap::new()).collect();
+    let mut by_level: Vec<FastMap<u64, Pending>> = (0..8).map(|_| FastMap::default()).collect();
     for (i, root) in live.iter().enumerate() {
         root_index.insert(root.id, i);
         let single = sets.single(i);
@@ -154,8 +184,8 @@ fn scan_once(device: &Path) -> Result<SpaceMap> {
     }
 
     let meta_mult = disk.metadata_copies();
-    let mut meta_by_set: HashMap<u32, u64> = HashMap::new();
-    let mut extents: HashMap<u64, (u32, u64)> = HashMap::new();
+    let mut meta_by_set: FastMap<u32, u64> = FastMap::default();
+    let mut extents: FastMap<u64, (u32, u64)> = FastMap::default();
     let mut blocks = 0;
     let mut reading = Duration::ZERO;
     for level in (0..by_level.len()).rev() {
@@ -183,7 +213,7 @@ fn scan_once(device: &Path) -> Result<SpaceMap> {
         }
     }
 
-    let mut data_by_set: HashMap<u32, u64> = HashMap::new();
+    let mut data_by_set: FastMap<u32, u64> = FastMap::default();
     let mut data_bytes = 0;
     for (set, bytes) in extents.values() {
         *data_by_set.entry(*set).or_default() += bytes;
@@ -232,7 +262,7 @@ struct Pending {
 
 fn merge_pending(
     sets: &mut Interner,
-    level: &mut HashMap<u64, Pending>,
+    level: &mut FastMap<u64, Pending>,
     bytenr: u64,
     set: u32,
     generation: Option<u64>,
@@ -310,12 +340,12 @@ struct Interner {
     words: usize,
     sets: Vec<Box<[u64]>>,
     index: HashMap<Box<[u64]>, u32>,
-    unions: HashMap<(u32, u32), u32>,
+    unions: FastMap<(u32, u32), u32>,
 }
 
 impl Interner {
     fn new(words: usize) -> Self {
-        Self { words, sets: Vec::new(), index: HashMap::new(), unions: HashMap::new() }
+        Self { words, sets: Vec::new(), index: HashMap::new(), unions: FastMap::default() }
     }
 
     fn intern(&mut self, set: Box<[u64]>) -> u32 {

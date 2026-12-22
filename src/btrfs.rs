@@ -316,14 +316,26 @@ pub fn subvol_id(path: &Path) -> Result<u64> {
     Ok(args.treeid)
 }
 
-/// True se o path é um subvolume btrfs (não só diretório).
+/// True se o path é um subvolume btrfs (não só diretório): a raiz de todo
+/// subvolume tem o inode 256, a mesma conferência do `btrfs`. Direto no kernel,
+/// sem um processo por consulta que pudesse falhar e passar por "não é".
 pub fn is_subvolume(path: &Path) -> bool {
-    crate::proc::command("btrfs")
-        .args(["subvolume", "show"])
-        .arg(path)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    const SUBVOLUME_ROOT_INODE: u64 = 256;
+    if !fs::metadata(path).is_ok_and(|m| m.is_dir() && m.ino() == SUBVOLUME_ROOT_INODE) {
+        return false;
+    }
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut st = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: caminho C válido; statfs preenche a struct quando devolve 0.
+    if unsafe { libc::statfs(c_path.as_ptr(), st.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: inicializado acima.
+    unsafe { st.assume_init() }.f_type == libc::BTRFS_SUPER_MAGIC
 }
 
 /// Timestamp local formatado pra naming de backup.

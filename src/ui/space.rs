@@ -289,7 +289,7 @@ fn detail(slice: &Slice) -> String {
         Kind::Trash | Kind::Auto | Kind::Fixed => format!("{n} checkpoints"),
         Kind::Orphan if n == 1 => "1 restore antigo".to_string(),
         Kind::Orphan => format!("{n} restores antigos"),
-        Kind::Other => "Regret e avulsos do Snapper".to_string(),
+        Kind::Other => format!("{n} do Snapper, snap-pac ou Regret"),
         Kind::Metadata => "reservados pelo btrfs".to_string(),
     }
 }
