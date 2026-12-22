@@ -310,6 +310,9 @@ fn run_cleanup(cfg: &config::Config) {
     if cfg.keep_groups == 0 && cfg.keep_pacman == 0 {
         return; // ilimitado
     }
+    if sees_half_checkpoints() {
+        return;
+    }
     if let Err(e) = try_cleanup(cfg) {
         snapshots::print_cleanup_failed(&e);
     }
@@ -349,6 +352,9 @@ fn purge_expired_trash(cfg: &config::Config) -> usize {
 }
 
 fn try_purge_expired_trash(cfg: &config::Config) -> (usize, Result<()>) {
+    if sees_half_checkpoints() {
+        return (0, Ok(()));
+    }
     let trashed = match group::list_trashed_groups() {
         Ok(trashed) => trashed,
         Err(e) => return (0, Err(e)),
@@ -1320,6 +1326,9 @@ fn trashed_regret_checkpoint(origin_date: &str) -> Result<Option<Group>> {
 /// Apaga as cópias do Regret `origin_date` na lixeira, menos `keep_id`.
 /// Devolve os snapshots apagados.
 fn purge_duplicate_regrets_in_trash(keep_id: i64, origin_date: &str) -> usize {
+    if sees_half_checkpoints() {
+        return 0;
+    }
     let Ok(groups) = group::list_trashed_groups() else {
         return 0;
     };
@@ -1518,6 +1527,9 @@ pub fn delete(yes: bool, purge: bool) -> Result<()> {
     if gate_pending_restore_if_any(&configs)? {
         return Ok(());
     }
+    // Só depois do gate: um restore feito do resgate ainda pode precisar do
+    // sync do /boot, e a recusa manda reiniciar.
+    refuse_from_snapshot_boot()?;
 
     // Livre lido antes da purga de carona: o que ela solta continua saindo
     // em segundo plano enquanto a tela está aberta, e entra no mesmo
@@ -1952,6 +1964,11 @@ fn delete_group_members(g: &Group) -> (usize, Result<()>) {
 /// ou apagar de vez. Não gateia pending — flip de userdata e delete de
 /// snapshots na lixeira não tocam a máquina de restauração pendente.
 pub fn trash() -> Result<()> {
+    // Mesma ordem do `delete`.
+    if gate_pending_restore_if_any(&snapper::list_configs()?)? {
+        return Ok(());
+    }
+    refuse_from_snapshot_boot()?;
     let cfg = config::load();
     let all_trashed = group::list_trashed_groups()?;
     if all_trashed.is_empty() {
@@ -2284,6 +2301,12 @@ struct SpaceTargets {
 pub fn space() -> Result<()> {
     let (total, free) = disk_bytes(Path::new("/")).context("ler o tamanho do disco")?;
     space_ui::print_disk(total, free);
+    if has_pending_restore()? {
+        bail!(
+            "há uma restauração aguardando reboot, e até lá os checkpoints não podem ser lidos.\n  \
+             Rode 'snapg doctor' para concluir ou cancelar."
+        );
+    }
     let device = btrfs::fs_device("/")?;
     let rescue = booted_from_snapshot()?;
     space_ui::print_reading();
@@ -2332,12 +2355,46 @@ pub fn space() -> Result<()> {
     })
 }
 
-/// Boot por um snapshot (resgate). O `/.snapshots` dele é vazio: o Snapper não
-/// vê os checkpoints do root, cada grupo aparece só com `/home` e `/root`, e
-/// apagá-lo deixaria a metade do root para trás. O root que um restore deixou
-/// montado até o reboot também diverge do fstab, mas é o caso do gate de pending.
+/// Boot por um snapshot (resgate) em que o Snapper não vê os checkpoints do
+/// root: cada grupo aparece só com `/home` e `/root`, e apagá-lo deixaria a
+/// metade do root para trás. O root que um restore deixou montado até o reboot
+/// também diverge do fstab, mas é o caso do gate de pending.
 fn booted_from_snapshot() -> Result<bool> {
-    Ok(boot::detect_rescue_boot()?.is_some_and(|ctx| pending_current_subvol(&ctx.current_subvol).is_none()))
+    let Some(ctx) = boot::detect_rescue_boot()? else {
+        return Ok(false);
+    };
+    if pending_current_subvol(&ctx.current_subvol).is_some() {
+        return Ok(false);
+    }
+    root_checkpoints_hidden()
+}
+
+/// O `.snapshots` aninhado não entra num snapshot: no lugar dele fica um
+/// diretório vazio. Montado pelo fstab (`@snapshots`), ele aparece inteiro, e
+/// num boot normal com o fstab escrito de outro jeito também.
+fn root_checkpoints_hidden() -> Result<bool> {
+    let mut root_config = false;
+    for cfg in snapper::list_configs()? {
+        root_config |= snapper::config_subvolume(&cfg)? == "/";
+    }
+    Ok(root_config && !btrfs::is_subvolume(Path::new("/.snapshots")))
+}
+
+/// `delete` e `trash`: num boot por snapshot, recusa antes de tocar em algo.
+fn refuse_from_snapshot_boot() -> Result<()> {
+    if !booted_from_snapshot()? {
+        return Ok(());
+    }
+    bail!(
+        "o sistema foi iniciado por um snapshot, e daqui os checkpoints aparecem sem o /.\n  \
+         Mexer neles agora deixaria cada um pela metade. Reinicie no sistema normal e repita."
+    )
+}
+
+/// Para as limpezas que rodam sozinhas (retenção, purga da lixeira): na dúvida,
+/// não limpa. O próximo save no sistema normal faz o que ficou.
+fn sees_half_checkpoints() -> bool {
+    booted_from_snapshot().unwrap_or(true)
 }
 
 /// Roda `f` com o top-level montado e desmonta depois, com erro ou sem.
