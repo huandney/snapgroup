@@ -5,7 +5,8 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.17.0-beta] - 2026-12-22
+> Commits: `3713dd8`, `f8f54a2`, `9f7881c`, `150294a`, `0e1099c`, `579e412`, `47a68d6`
 
 ### Space
 - **Feature**: `snapg space` shows where the disk went and what to delete first. One bar covers the whole disk, split into the current system, the trash, orphan backups, "não fixos", "fixos", other snapshots (the Regret and Snapper's own) and btrfs metadata, each with its size and count, and the total held by snapshots. "Maiores" lists the five checkpoints or backups that free the most when deleted alone. Blocks shared between snapshots are counted once: each kind shows what it frees after the ones above it, so the rows add up to the disk. On a disk the exact reading does not support (RAID, several devices), it still shows the free space, says why the split is missing, and gives the recommendation with counts instead of sizes. A checkpoint or backup that cannot be read is named and left out, instead of ending the command.
