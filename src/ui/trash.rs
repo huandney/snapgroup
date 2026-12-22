@@ -37,7 +37,7 @@ pub(crate) fn select_trash_action(
             Some(1) => Mode::TrashPurge,
             _ => return Ok(None),
         };
-        let ctx = DeleteContext { groups, kernel_labels, origins: &origins, orphans: &[], mode, purge_due: &purge_due };
+        let ctx = DeleteContext { groups, kernel_labels, origins: &origins, orphans: &[], mode, purge_due: &purge_due, recommended: None };
         let Some(sel) = delete_ui::select_trash_groups(&ctx, estimate)? else {
             continue;
         };
@@ -50,7 +50,7 @@ pub(crate) fn select_trash_action(
 
 /// Quanto falta pro purge automático: `prune_days` menos os dias já passados
 /// desde a marca de trash. <= 0 → vencido (sai no próximo save/delete).
-fn purge_due(g: &Group, prune_days: u64) -> PurgeDue {
+pub(crate) fn purge_due(g: &Group, prune_days: u64) -> PurgeDue {
     let Some(marked) = group::trash_epoch(g) else {
         return PurgeDue { label: "?".to_string(), expired: false };
     };

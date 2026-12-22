@@ -33,6 +33,7 @@ makepkg -si
 | `snapg list` | Lista grupos existentes (mais recente primeiro) e o Regret ativo, se houver |
 | `snapg restore` | Restauração interativa via TUI: escolhe um checkpoint **ou** o Regret; Regret pendente desfaz sem comando separado |
 | `snapg delete [-y]` | Apaga checkpoints (TUI multi-seleção; `-y` apaga o mais recente sem perguntar) |
+| `snapg space` | Mostra o que ocupa o disco (sistema atual, lixeira, backups órfãos, checkpoints não fixos e fixos) e os itens que mais liberam espaço, e recomenda o que apagar: a lixeira, órfãos com mais de 30 dias e não fixos além dos 5 mais novos do `save` e dos 5 do pacman. Enter abre a lista com a recomendação marcada; o que você confirmar é apagado de vez, sem lixeira |
 | `snapg pacman [on\|off]` | Escolhe quem faz os checkpoints das transações do pacman: o snapg (`on`) ou o snap-pac (`off`). Sem argumento, mostra o atual |
 | `snapg log` | Mostra o que cada checkpoint do pacman instalou, atualizou ou removeu |
 | `snapg setup` | Ajustes numa tela só: quem faz os checkpoints do pacman, quantos manter, dias na lixeira e o filtro do restore. Cada mudança é gravada na hora |

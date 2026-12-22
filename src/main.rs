@@ -98,6 +98,8 @@ fn dispatch(command: cli::Command) -> Result<()> {
             commands::prepare_hook_output();
             hook_exit(commands::boot_check())
         }
+        // Só lê até o Enter; o lock é pego antes de abrir a lista de apagar.
+        cli::Command::Space => commands::space(),
         cli::Command::SpaceProbe => commands::space_probe(),
         cli::Command::BootClean => match lock::try_acquire()? {
             Some(_lock) => commands::boot_clean(),

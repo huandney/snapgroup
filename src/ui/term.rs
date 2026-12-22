@@ -220,6 +220,11 @@ fn screen() -> Screen {
     *SCREEN.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Para quem imprime direto: há conteúdo acima, a próxima seção pula linha.
+pub fn mark_content() {
+    set_screen(Screen::Content);
+}
+
 fn set_screen(state: Screen) {
     *SCREEN.lock().unwrap_or_else(|e| e.into_inner()) = state;
 }

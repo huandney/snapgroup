@@ -251,6 +251,49 @@ fn parse_nested_subvolumes(listing: &str, subvol: &str) -> Result<Vec<std::path:
     Ok(nested)
 }
 
+/// Todos os subvolumes do filesystem: `(tree id, path relativo ao top-level)`.
+pub fn all_subvolumes(toplevel: &Path) -> Result<Vec<(u64, String)>> {
+    let out = crate::proc::command("btrfs")
+        .args(["subvolume", "list"])
+        .arg(toplevel)
+        .output()
+        .context("btrfs subvolume list falhou")?;
+    if !out.status.success() {
+        bail!("list {}: {}", toplevel.display(), String::from_utf8_lossy(&out.stderr));
+    }
+    parse_all_subvolumes(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_all_subvolumes(listing: &str) -> Result<Vec<(u64, String)>> {
+    listing
+        .lines()
+        .map(|line| {
+            let (head, path) = line.split_once(" path ").with_context(|| format!("listagem sem path: '{line}'"))?;
+            let id = head.split_whitespace().nth(1).and_then(|id| id.parse().ok());
+            Ok((id.with_context(|| format!("listagem sem id: '{line}'"))?, path.to_string()))
+        })
+        .collect()
+}
+
+/// Ids dos subvolumes montados de `device`, pelo `subvolid=` das opções.
+pub fn mounted_subvol_ids(device: &str) -> Result<Vec<u64>> {
+    let content = fs::read_to_string("/proc/self/mountinfo").context("ler /proc/self/mountinfo")?;
+    Ok(parse_mounted_subvol_ids(&content, device))
+}
+
+fn parse_mounted_subvol_ids(mountinfo: &str, device: &str) -> Vec<u64> {
+    mountinfo
+        .lines()
+        .filter_map(|line| {
+            let mut tail = line.split_once(" - ")?.1.split_whitespace();
+            if tail.next() != Some("btrfs") || tail.next() != Some(device) {
+                return None;
+            }
+            tail.next()?.split(',').find_map(|o| o.strip_prefix("subvolid="))?.parse().ok()
+        })
+        .collect()
+}
+
 /// Id (tree id) do subvolume que contém `path`, pelo ioctl `INO_LOOKUP`:
 /// com `treeid = 0` o kernel devolve a árvore do próprio fd.
 pub fn subvol_id(path: &Path) -> Result<u64> {
@@ -390,5 +433,20 @@ mod tests {
         assert!(parse_nested_subvolumes("", "@").unwrap().is_empty());
         // Path de outro subvolume: listagem inesperada vira erro, não é ignorada.
         assert!(parse_nested_subvolumes("ID 1 gen 1 top level 5 path @home/x\n", "@").is_err());
+    }
+
+    #[test]
+    fn parses_ids_of_all_and_of_mounted_subvolumes() {
+        let listing = "ID 5209 gen 9 top level 5 path @\nID 6001 gen 8 top level 257 path @/.snapshots/12/snapshot\n";
+        assert_eq!(
+            super::parse_all_subvolumes(listing).unwrap(),
+            [(5209, "@".to_string()), (6001, "@/.snapshots/12/snapshot".to_string())]
+        );
+        assert!(super::parse_all_subvolumes("lixo").is_err());
+
+        let mounts = "29 1 0:26 /@ / rw,noatime shared:1 - btrfs /dev/nvme0n1p4 rw,ssd,subvolid=5209,subvol=/@\n\
+                      30 1 0:27 /@x /mnt rw shared:2 - btrfs /dev/sdb1 rw,subvolid=300,subvol=/@x\n\
+                      31 1 0:28 / /tmp rw shared:3 - tmpfs tmpfs rw\n";
+        assert_eq!(super::parse_mounted_subvol_ids(mounts, "/dev/nvme0n1p4"), [5209]);
     }
 }

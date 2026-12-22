@@ -1,6 +1,7 @@
 //! Tela do `snapg delete`: checkpoints e backups órfãos numa lista só, com o
 //! espaço que a seleção libera no topo, recalculado a cada marcação. A lixeira
-//! (`snapg trash`) usa a mesma tela, só com checkpoints.
+//! (`snapg trash`) usa a mesma tela, só com checkpoints, e o `snapg space` a
+//! abre com a lixeira junto e a recomendação já marcada.
 
 use crate::group::{self, Group, GroupId};
 use crate::orphan::OrphanBackup;
@@ -13,14 +14,15 @@ use anyhow::{Context, Result, bail};
 use console::{Key, Term, style};
 use std::collections::{BTreeSet, HashMap};
 
-/// Índices em `groups` e em `orphans` escolhidos para apagar.
+/// Índices em `groups` e em `orphans` escolhidos para apagar, em ordem.
+#[derive(Default, Clone, Debug, PartialEq)]
 pub(crate) struct DeletePlan {
     pub(crate) groups: Vec<usize>,
     pub(crate) orphans: Vec<usize>,
 }
 
 /// Espaço que a seleção libera, separado por tipo na ordem em que é somado:
-/// backups, depois não fixos, depois fixos. Cada parte é o que ela acrescenta
+/// lixeira, backups, não fixos e fixos. Cada parte é o que ela acrescenta
 /// às anteriores (o que dois tipos dividem conta uma vez, no primeiro).
 /// Backups saem na hora; checkpoints, no purge da lixeira (ou na hora com
 /// `--purge`).
@@ -29,12 +31,14 @@ pub(crate) enum Estimate {
     Unavailable(String),
     /// Partes em bytes de dados, os que voltam ao livre do `df`. `metadata` é o
     /// da seleção inteira: sai das árvores, mas fica reservado no btrfs.
-    Ready { orphans: u64, auto: u64, fixed: u64, metadata: u64, scanned: u64 },
+    Ready { trash: u64, orphans: u64, auto: u64, fixed: u64, metadata: u64, scanned: u64 },
 }
 
 /// Rosa dos checkpoints fixos: longe do amarelo ("agora") e do azul-claro
 /// ("no purge") que marcam a seleção.
-const FIXED_COLOR: u8 = 211;
+pub(crate) const FIXED_COLOR: u8 = 211;
+/// Verde-cinza do que já está na lixeira, no `space`.
+pub(crate) const TRASH_COLOR: u8 = 108;
 
 /// Para onde a seleção vai, e com isso o título, o rodapé e o bloco de espaço.
 #[derive(Clone, Copy, PartialEq)]
@@ -46,18 +50,29 @@ pub(crate) enum Mode {
     TrashPurge,
     /// Lixeira → Restaurar para o pool: nada sai, então sem bloco de espaço.
     TrashRestore,
+    /// `snapg space` → Enter: tudo sai agora. Os primeiros `trashed` grupos do
+    /// contexto são os da lixeira.
+    Space { trashed: usize },
 }
 
 impl Mode {
+    /// Quantos dos primeiros grupos mostrar na seção da lixeira.
+    fn trashed(self) -> usize {
+        match self {
+            Mode::Space { trashed } => trashed,
+            _ => 0,
+        }
+    }
+
     /// Os checkpoints marcados saem do disco ao confirmar.
     fn leaves_now(self) -> bool {
-        matches!(self, Mode::Delete { purge: true, .. } | Mode::TrashPurge)
+        matches!(self, Mode::Delete { purge: true, .. } | Mode::TrashPurge | Mode::Space { .. })
     }
 
     fn title(self) -> &'static str {
         match self {
             Mode::Delete { .. } => "Apagar",
-            Mode::TrashPurge => "Apagar de vez",
+            Mode::TrashPurge | Mode::Space { .. } => "Apagar de vez",
             Mode::TrashRestore => "Restaurar para o pool",
         }
     }
@@ -78,8 +93,10 @@ pub(crate) struct DeleteContext<'a> {
     pub(crate) origins: &'a HashMap<GroupId, String>,
     pub(crate) orphans: &'a [OrphanBackup],
     pub(crate) mode: Mode,
-    /// Um por grupo na lixeira; vazio no `delete`.
+    /// Um por grupo da lixeira, na ordem de `groups`; vazio no `delete`.
     pub(crate) purge_due: &'a [PurgeDue],
+    /// O que abre marcado e a tecla `r` remarca. Só no `space`.
+    pub(crate) recommended: Option<&'a DeletePlan>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -111,6 +128,15 @@ impl Selection {
         if !set.remove(&i) {
             set.insert(i);
         }
+    }
+
+    fn mark(&mut self, plan: &DeletePlan) {
+        self.groups = plan.groups.iter().copied().collect();
+        self.orphans = plan.orphans.iter().copied().collect();
+    }
+
+    fn is(&self, plan: &DeletePlan) -> bool {
+        self.groups.iter().eq(&plan.groups) && self.orphans.iter().eq(&plan.orphans)
     }
 
     fn is_empty(&self) -> bool {
@@ -177,17 +203,21 @@ pub(crate) fn select_delete_plan(
         bail!("snapg delete precisa de um terminal (use -y para o checkpoint mais recente)");
     }
     let _alt = AltScreen::enter();
-    let rows: Vec<Row> = (0..ctx.groups.len())
-        .map(Row::Group)
-        .chain((0..ctx.orphans.len()).map(Row::Orphan))
-        .collect();
+    let rows = plan_rows(ctx);
     let mut sel = Selection { groups: BTreeSet::new(), orphans: BTreeSet::new(), cursor: 0, offset: 0 };
+    if let Some(plan) = ctx.recommended {
+        sel.mark(plan);
+    }
+    let prompt = |sel: &Selection| match ctx.mode {
+        Mode::Space { .. } => format!("Apagar {}?", items_text(sel.groups.len() + sel.orphans.len())),
+        _ => "Apagar?".to_string(),
+    };
     loop {
         if !pick(ctx, &rows, &mut sel, estimate)? {
             return Ok(None);
         }
         let summary = summary_text(ctx, &sel, &estimate(&sel.groups, &sel.orphans));
-        match review_cards(&review(ctx, &sel), "Apagar", "Apagar?", &summary)? {
+        match review_cards(&review(ctx, &sel), ctx.mode.title(), &prompt(&sel), &summary)? {
             ReviewDecision::Proceed => {
                 return Ok(Some(DeletePlan {
                     groups: sel.groups.into_iter().collect(),
@@ -198,6 +228,22 @@ pub(crate) fn select_delete_plan(
             ReviewDecision::Cancel => return Ok(None),
         }
     }
+}
+
+/// Itens na ordem da tela: a lixeira (só no `space`) vem antes dos órfãos, que
+/// ali são oferecidos antes dos checkpoints.
+fn plan_rows(ctx: &DeleteContext<'_>) -> Vec<Row> {
+    let groups = |range: std::ops::Range<usize>| range.map(Row::Group);
+    let orphans = (0..ctx.orphans.len()).map(Row::Orphan);
+    let trashed = ctx.mode.trashed();
+    match ctx.mode {
+        Mode::Space { .. } => groups(0..trashed).chain(orphans).chain(groups(trashed..ctx.groups.len())).collect(),
+        _ => groups(0..ctx.groups.len()).chain(orphans).collect(),
+    }
+}
+
+fn items_text(n: usize) -> String {
+    if n == 1 { "1 item".to_string() } else { format!("{n} itens") }
 }
 
 /// Laço de teclas da lista. `true` = enter com algo marcado; `false` = saiu.
@@ -250,16 +296,22 @@ fn pick(
             Key::Char('o') => toggle_all(&mut sel.orphans, 0..ctx.orphans.len()),
             Key::Char('n') => toggle_all(
                 &mut sel.groups,
-                (0..ctx.groups.len()).filter(|&i| group::is_auto(&ctx.groups[i])),
+                (ctx.mode.trashed()..ctx.groups.len()).filter(|&i| group::is_auto(&ctx.groups[i])),
             ),
             Key::Char('f') => toggle_all(
                 &mut sel.groups,
-                (0..ctx.groups.len()).filter(|&i| !group::is_auto(&ctx.groups[i])),
+                (ctx.mode.trashed()..ctx.groups.len()).filter(|&i| !group::is_auto(&ctx.groups[i])),
             ),
-            Key::Char('v') => toggle_all(
+            Key::Char('v') if ctx.mode.trashed() == 0 => toggle_all(
                 &mut sel.groups,
                 (0..ctx.purge_due.len()).filter(|&i| ctx.purge_due[i].expired),
             ),
+            Key::Char('l') => toggle_all(&mut sel.groups, 0..ctx.mode.trashed()),
+            Key::Char('r') => {
+                if let Some(plan) = ctx.recommended {
+                    sel.mark(plan);
+                }
+            }
             Key::Char('t') => toggle_everything(ctx, sel),
             Key::Enter if !sel.is_empty() => {
                 let _ = term.show_cursor();
@@ -280,6 +332,9 @@ fn pick(
 fn fixed_lines(mode: Mode) -> usize {
     if mode == Mode::TrashRestore {
         return 7;
+    }
+    if matches!(mode, Mode::Space { .. }) {
+        return 11; // dicas em duas linhas
     }
     10
 }
@@ -304,7 +359,11 @@ fn render(
         style("SnapGroup").color256(214).bold(),
         style(DISPLAY_VERSION).dim()
     ));
-    out.push(format!("{PAGE_INDENT}{} {}", title("▪"), title(ctx.mode.title())));
+    let warning = match ctx.mode {
+        Mode::Space { .. } => format!("  {}", style("sem lixeira, não dá para desfazer").red()),
+        _ => String::new(),
+    };
+    out.push(format!("{PAGE_INDENT}{} {}{warning}", title("▪"), title(ctx.mode.title())));
     out.push(String::new());
     out.extend(space_block(ctx, sel, est, width));
     out.push(String::new());
@@ -326,17 +385,29 @@ fn render(
 
     out.push(String::new());
     let mut keys = vec!["espaço marca"];
+    if ctx.recommended.is_some() {
+        keys.push("r recomendados");
+    }
+    if ctx.mode.trashed() > 0 {
+        keys.push("l lixeira");
+    }
+    let live = &ctx.groups[ctx.mode.trashed()..];
     if !ctx.orphans.is_empty() {
         keys.push("o órfãos");
     }
-    if ctx.groups.iter().any(group::is_auto) {
+    if live.iter().any(group::is_auto) {
         keys.push("n não fixos");
     }
-    if ctx.groups.iter().any(|g| !group::is_auto(g)) {
+    if live.iter().any(|g| !group::is_auto(g)) {
         keys.push("f fixos");
     }
-    if ctx.purge_due.iter().any(|due| due.expired) {
+    // No `space`, `l` já marca a lixeira, e as dicas não caberiam em 80 colunas.
+    if ctx.mode.trashed() == 0 && ctx.purge_due.iter().any(|due| due.expired) {
         keys.push("v vencidos");
+    }
+    if matches!(ctx.mode, Mode::Space { .. }) {
+        out.push(format!("{CONTENT_INDENT}{}", style(keys.join(" · ")).dim()));
+        keys.clear();
     }
     keys.push("t tudo");
     keys.push(match ctx.mode {
@@ -344,7 +415,7 @@ fn render(
         _ => "enter revisa",
     });
     keys.push(match ctx.mode {
-        Mode::Delete { .. } => "esc sai",
+        Mode::Delete { .. } | Mode::Space { .. } => "esc sai",
         _ => "esc volta",
     });
     let position = if list.len() > height {
@@ -379,7 +450,15 @@ fn space_block(ctx: &DeleteContext<'_>, sel: &Selection, est: &Estimate, width: 
             style("░".repeat(cells)).dim().to_string(),
             style(format!("espaço indisponível: {reason}")).dim().to_string(),
         ),
-        Estimate::Ready { orphans, auto, fixed, metadata, scanned } => (
+        Estimate::Ready { trash, orphans, auto, fixed, scanned, .. } if matches!(ctx.mode, Mode::Space { .. }) => (
+            space_bar(
+                &[(*trash, Paint::Trash), (*orphans, Paint::Now), (*auto, Paint::Purge), (*fixed, Paint::Fixed)],
+                *scanned,
+                cells,
+            ),
+            space_freed_text(sel, *trash, *orphans, *auto, *fixed),
+        ),
+        Estimate::Ready { orphans, auto, fixed, metadata, scanned, .. } => (
             space_bar(&[(*orphans, Paint::Now), (*auto, Paint::Purge), (*fixed, Paint::Fixed)], *scanned, cells),
             freed_text(ctx, sel, *orphans, *auto, *fixed) + &metadata_note(sel, *metadata),
         ),
@@ -402,6 +481,7 @@ fn metadata_note(sel: &Selection, metadata: u64) -> String {
 
 #[derive(Clone, Copy)]
 enum Paint {
+    Trash,
     Now,
     Purge,
     Fixed,
@@ -409,6 +489,7 @@ enum Paint {
 
 fn paint(text: String, paint: Paint) -> String {
     match paint {
+        Paint::Trash => style(text).color256(TRASH_COLOR).to_string(),
         Paint::Now => style(text).yellow().to_string(),
         Paint::Purge => style(text).cyan().to_string(),
         Paint::Fixed => style(text).color256(FIXED_COLOR).to_string(),
@@ -458,6 +539,33 @@ fn freed_text(ctx: &DeleteContext<'_>, sel: &Selection, orphans: u64, auto: u64,
     parts.join(&dot)
 }
 
+/// "libera 142.5 GiB: 38.6 lixeira, 19.8 órfãos, 84.1 não fixos". Sem repetir
+/// "GiB", os quatro tipos juntos cabem em 80 colunas.
+fn space_freed_text(sel: &Selection, trash: u64, orphans: u64, auto: u64, fixed: u64) -> String {
+    if sel.is_empty() {
+        return style("marque itens para ver quanto espaço sai").dim().to_string();
+    }
+    let parts: Vec<String> = [
+        (trash, "lixeira", Paint::Trash),
+        (orphans, "órfãos", Paint::Now),
+        (auto, "não fixos", Paint::Purge),
+        (fixed, "fixos", Paint::Fixed),
+    ]
+    .into_iter()
+    .filter(|(bytes, ..)| *bytes > 0)
+    .map(|(bytes, name, kind)| {
+        let (number, unit) = human_bytes_parts(bytes);
+        let number = if unit == "GiB" { number } else { format!("{number} {unit}") };
+        paint(format!("{number} {name}"), kind)
+    })
+    .collect();
+    let total = format!("{} {}", style("libera").dim(), human_bytes(trash + orphans + auto + fixed));
+    if parts.is_empty() {
+        return total;
+    }
+    format!("{total}{}{}", style(": ").dim(), parts.join(&style(", ").dim().to_string()))
+}
+
 /// Barra na escala de tudo que o disco guarda (dados + metadados lidos), uma
 /// cor por tipo, na ordem dada.
 fn space_bar(parts: &[(u64, Paint)], scanned: u64, cells: usize) -> String {
@@ -481,6 +589,12 @@ fn blocks(eighths: usize) -> String {
 }
 
 fn counts_text(ctx: &DeleteContext<'_>, sel: &Selection) -> String {
+    if matches!(ctx.mode, Mode::Space { .. }) {
+        let marked = sel.groups.len() + sel.orphans.len();
+        let all = ctx.groups.len() + ctx.orphans.len();
+        let by = if marked > 0 && ctx.recommended.is_some_and(|plan| sel.is(plan)) { " pela recomendação" } else { "" };
+        return format!("{marked} de {} marcados{by}", items_text(all));
+    }
     let mut parts = Vec::new();
     if !ctx.groups.is_empty() {
         let dest = match ctx.mode {
@@ -504,111 +618,159 @@ const DATE_WIDTH: usize = 16;
 const FIX_WIDTH: usize = 4;
 
 /// Linhas da lista (seções, cabeçalhos de coluna e itens) e a linha do cursor.
+/// A ordem das seções é a de `plan_rows`.
 fn list_lines(ctx: &DeleteContext<'_>, rows: &[Row], sel: &Selection, width: usize) -> (Vec<String>, usize) {
     let mut lines = Vec::new();
     let mut cursor_line = 0;
-    // "> ■ " antes de cada item.
-    let prefix = CONTENT_INDENT.len() + 4;
-
-    if !ctx.groups.is_empty() {
-        let kernel_w = ctx
-            .groups
-            .iter()
-            .map(|g| kernel_label(ctx.kernel_labels, g.id).chars().count())
-            .max()
-            .unwrap_or(0)
-            .max("Kernel".len());
-        let purge_w = ctx
-            .purge_due
-            .iter()
-            .map(|due| due.label.chars().count())
-            .max()
-            .map(|w| w.max(PURGE_HEADER.len()));
-        let fixed = prefix + FIX_WIDTH + 2 + 3 + kernel_w + 3 + DATE_WIDTH + purge_w.map_or(0, |w| w + 3);
-        let wanted_name = ctx
-            .groups
-            .iter()
-            .map(|g| group::description(g).chars().count())
-            .max()
-            .unwrap_or(0)
-            .clamp("Nome".len(), NAME_MAX);
-        let (name_w, origin_w) =
-            fit_name_and_origin(wanted_name, origin_width(ctx.origins), width.saturating_sub(fixed));
-        let origin_header = if origin_w > 0 { format!("{ORIGIN_HEADER:<origin_w$}   ") } else { String::new() };
-        lines.push(format!("{PAGE_INDENT}{}", title("▪ Checkpoints")));
-        let purge_header = purge_w.map(|w| format!("   {PURGE_HEADER:<w$}")).unwrap_or_default();
-        lines.push(style(format!(
-            "{}{:FIX_WIDTH$}  {:<name_w$}   {origin_header}{:<kernel_w$}   {:<DATE_WIDTH$}{purge_header}",
-            " ".repeat(prefix),
-            "",
-            "Nome",
-            "Kernel",
-            "Data"
-        ))
-        .dim()
-        .to_string());
-        for (i, g) in ctx.groups.iter().enumerate() {
-            let row = Row::Group(i);
-            let at_cursor = rows.get(sel.cursor) == Some(&row);
-            if at_cursor {
-                cursor_line = lines.len();
-            }
-            let fix = if group::is_auto(g) { "" } else { "fixo" };
-            let name = fit(group::description(g), name_w);
-            let purge = match (ctx.purge_due.get(i), purge_w) {
-                (Some(due), Some(w)) if due.expired => format!("   {}", style(format!("{:<w$}", due.label)).yellow()),
-                (Some(due), Some(w)) => format!("   {:<w$}", due.label),
-                _ => String::new(),
-            };
-            let rest = format!(
-                "   {}{:<kernel_w$}   {:<DATE_WIDTH$}{purge}",
-                origin_cell(ctx.origins, g.id, origin_w),
-                kernel_label(ctx.kernel_labels, g.id),
-                short_datetime(group::date(g))
-            );
-            let kind = if fix.is_empty() { Paint::Purge } else { Paint::Fixed };
-            let fix = format!("{fix:<FIX_WIDTH$}  ");
-            lines.push(item_line(at_cursor, sel.has(row), kind, &fix, &name, &rest));
-        }
+    let trashed = ctx.mode.trashed();
+    let checkpoints = trashed..ctx.groups.len();
+    let space = matches!(ctx.mode, Mode::Space { .. });
+    if trashed > 0 {
+        group_section(ctx, rows, sel, width, "▪ Lixeira", 0..trashed, &mut lines, &mut cursor_line);
     }
-
+    if !space && !checkpoints.is_empty() {
+        group_section(ctx, rows, sel, width, "▪ Checkpoints", checkpoints.clone(), &mut lines, &mut cursor_line);
+    }
     if !ctx.orphans.is_empty() {
-        if !lines.is_empty() {
-            lines.push(String::new());
-        }
-        let members_w = ctx
-            .orphans
-            .iter()
-            .map(|o| members_text(o).chars().count())
-            .max()
-            .unwrap_or(0)
-            .max("Subvolumes".len());
-        lines.push(format!(
-            "{PAGE_INDENT}{} {}",
-            title("▪ Backups órfãos"),
-            style("restos de restores fora do Snapper, sem lixeira").dim()
-        ));
-        lines.push(style(format!(
-            "{}{:FIX_WIDTH$}  {:<DATE_WIDTH$}   {:<members_w$}   Origem",
-            " ".repeat(prefix),
-            "",
-            "Criado",
-            "Subvolumes"
-        ))
-        .dim()
-        .to_string());
-        for (i, o) in ctx.orphans.iter().enumerate() {
-            let row = Row::Orphan(i);
-            let at_cursor = rows.get(sel.cursor) == Some(&row);
-            if at_cursor {
-                cursor_line = lines.len();
-            }
-            let name = format!("{:<DATE_WIDTH$}", short_datetime(&o.created));
-            let rest = format!("   {:<members_w$}   {}", members_text(o), style(origin(o)).dim());
-            lines.push(item_line(at_cursor, sel.has(row), Paint::Now, &" ".repeat(FIX_WIDTH + 2), &name, &rest));
-        }
+        separate(&mut lines);
+        orphan_section(ctx, rows, sel, &mut lines, &mut cursor_line);
+    }
+    if space && !checkpoints.is_empty() {
+        separate(&mut lines);
+        group_section(ctx, rows, sel, width, "▪ Checkpoints", checkpoints, &mut lines, &mut cursor_line);
     }
     (lines, cursor_line)
+}
+
+fn separate(lines: &mut Vec<String>) {
+    if !lines.is_empty() {
+        lines.push(String::new());
+    }
+}
+
+/// "> ■ " antes de cada item.
+const ITEM_PREFIX: usize = CONTENT_INDENT.len() + 4;
+
+/// As larguras saem de todos os grupos, para as seções ficarem alinhadas.
+#[allow(clippy::too_many_arguments)]
+fn group_section(
+    ctx: &DeleteContext<'_>,
+    rows: &[Row],
+    sel: &Selection,
+    width: usize,
+    heading: &str,
+    range: std::ops::Range<usize>,
+    lines: &mut Vec<String>,
+    cursor_line: &mut usize,
+) {
+    let kernel_w = ctx
+        .groups
+        .iter()
+        .map(|g| kernel_label(ctx.kernel_labels, g.id).chars().count())
+        .max()
+        .unwrap_or(0)
+        .max("Kernel".len());
+    let purge_w = ctx
+        .purge_due
+        .iter()
+        .map(|due| due.label.chars().count())
+        .max()
+        .map(|w| w.max(PURGE_HEADER.len()));
+    let fixed = ITEM_PREFIX + FIX_WIDTH + 2 + 3 + kernel_w + 3 + DATE_WIDTH + purge_w.map_or(0, |w| w + 3);
+    let wanted_name = ctx
+        .groups
+        .iter()
+        .map(|g| group::description(g).chars().count())
+        .max()
+        .unwrap_or(0)
+        .clamp("Nome".len(), NAME_MAX);
+    let (name_w, origin_w) =
+        fit_name_and_origin(wanted_name, origin_width(ctx.origins), width.saturating_sub(fixed));
+    let origin_header = if origin_w > 0 { format!("{ORIGIN_HEADER:<origin_w$}   ") } else { String::new() };
+    lines.push(format!("{PAGE_INDENT}{}", title(heading)));
+    let purge_header = purge_w
+        .filter(|_| range.start < ctx.purge_due.len())
+        .map(|w| format!("   {PURGE_HEADER:<w$}"))
+        .unwrap_or_default();
+    lines.push(style(format!(
+        "{}{:FIX_WIDTH$}  {:<name_w$}   {origin_header}{:<kernel_w$}   {:<DATE_WIDTH$}{purge_header}",
+        " ".repeat(ITEM_PREFIX),
+        "",
+        "Nome",
+        "Kernel",
+        "Data"
+    ))
+    .dim()
+    .to_string());
+    for i in range {
+        let g = &ctx.groups[i];
+        let row = Row::Group(i);
+        let at_cursor = rows.get(sel.cursor) == Some(&row);
+        if at_cursor {
+            *cursor_line = lines.len();
+        }
+        let trashed = i < ctx.mode.trashed();
+        let fix = if group::is_auto(g) { "" } else { "fixo" };
+        let name = fit(group::description(g), name_w);
+        let purge = match (ctx.purge_due.get(i), purge_w) {
+            (Some(due), Some(w)) if due.expired => format!("   {}", style(format!("{:<w$}", due.label)).yellow()),
+            (Some(due), Some(w)) => format!("   {:<w$}", due.label),
+            _ => String::new(),
+        };
+        let rest = format!(
+            "   {}{:<kernel_w$}   {:<DATE_WIDTH$}{purge}",
+            origin_cell(ctx.origins, g.id, origin_w),
+            kernel_label(ctx.kernel_labels, g.id),
+            short_datetime(group::date(g))
+        );
+        let kind = match fix {
+            _ if trashed => Paint::Trash,
+            "" => Paint::Purge,
+            _ => Paint::Fixed,
+        };
+        let fix = format!("{fix:<FIX_WIDTH$}  ");
+        lines.push(item_line(at_cursor, sel.has(row), kind, &fix, &name, &rest));
+    }
+}
+
+fn orphan_section(
+    ctx: &DeleteContext<'_>,
+    rows: &[Row],
+    sel: &Selection,
+    lines: &mut Vec<String>,
+    cursor_line: &mut usize,
+) {
+    let members_w = ctx
+        .orphans
+        .iter()
+        .map(|o| members_text(o).chars().count())
+        .max()
+        .unwrap_or(0)
+        .max("Subvolumes".len());
+    lines.push(format!(
+        "{PAGE_INDENT}{} {}",
+        title("▪ Backups órfãos"),
+        style("restos de restores fora do Snapper, sem lixeira").dim()
+    ));
+    lines.push(style(format!(
+        "{}{:FIX_WIDTH$}  {:<DATE_WIDTH$}   {:<members_w$}   Origem",
+        " ".repeat(ITEM_PREFIX),
+        "",
+        "Criado",
+        "Subvolumes"
+    ))
+    .dim()
+    .to_string());
+    for (i, o) in ctx.orphans.iter().enumerate() {
+        let row = Row::Orphan(i);
+        let at_cursor = rows.get(sel.cursor) == Some(&row);
+        if at_cursor {
+            *cursor_line = lines.len();
+        }
+        let name = format!("{:<DATE_WIDTH$}", short_datetime(&o.created));
+        let rest = format!("   {:<members_w$}   {}", members_text(o), style(origin(o)).dim());
+        lines.push(item_line(at_cursor, sel.has(row), Paint::Now, &" ".repeat(FIX_WIDTH + 2), &name, &rest));
+    }
 }
 
 /// Marcado: `■` e o nome na cor do tipo (a mesma da barra), o resto da linha
@@ -655,6 +817,7 @@ fn review(ctx: &DeleteContext<'_>, sel: &Selection) -> Vec<ReviewCard> {
     let mut cards = Vec::new();
     for &i in &sel.groups {
         let g = &ctx.groups[i];
+        let dest = if i < ctx.mode.trashed() { "da lixeira, apagado de vez" } else { dest };
         let name = group::description(g).trim();
         cards.push(ReviewCard {
             title: if name.is_empty() { format!("#{}", g.id) } else { name.to_string() },
@@ -678,6 +841,13 @@ fn review(ctx: &DeleteContext<'_>, sel: &Selection) -> Vec<ReviewCard> {
 
 fn summary_text(ctx: &DeleteContext<'_>, sel: &Selection, est: &Estimate) -> String {
     let mut parts = Vec::new();
+    if matches!(ctx.mode, Mode::Space { .. }) {
+        if let Estimate::Ready { trash, orphans, auto, fixed, .. } = est {
+            parts.push(format!("libera {} agora", human_bytes(trash + orphans + auto + fixed)));
+        }
+        parts.push("não dá para desfazer".to_string());
+        return parts.join(" · ");
+    }
     if !sel.groups.is_empty() {
         let dest = if ctx.mode.leaves_now() { "apagados de vez" } else { "para a lixeira" };
         parts.push(format!("{} checkpoints {dest}", sel.groups.len()));
@@ -776,11 +946,12 @@ mod tests {
                 subvols: vec![format!("@_backup_{i}")],
                 bases: vec!["@".to_string()],
                 created: "2026-05-01 00:00:00".to_string(),
+                backed_up: None,
             })
             .collect();
         let labels = HashMap::new();
         let mode = Mode::Delete { purge: false, trash_days: 15 };
-        let ctx = DeleteContext { groups: &[], kernel_labels: &labels, origins: &HashMap::new(), orphans: &orphans, mode, purge_due: &[] };
+        let ctx = DeleteContext { groups: &[], kernel_labels: &labels, origins: &HashMap::new(), orphans: &orphans, mode, purge_due: &[], recommended: None };
         let rows: Vec<Row> = (0..orphans.len()).map(Row::Orphan).collect();
         let mut sel = Selection { groups: BTreeSet::new(), orphans: BTreeSet::new(), cursor: 39, offset: 0 };
         for height in [12u16, 24, 40] {
@@ -799,9 +970,10 @@ mod tests {
             subvols: vec!["@_backup_x".to_string()],
             bases: vec!["@".to_string()],
             created: String::new(),
+            backed_up: None,
         }];
         let mode = Mode::Delete { purge: false, trash_days: 15 };
-        let mut ctx = DeleteContext { groups: &[], kernel_labels: &labels, origins: &HashMap::new(), orphans: &orphans, mode, purge_due: &[] };
+        let mut ctx = DeleteContext { groups: &[], kernel_labels: &labels, origins: &HashMap::new(), orphans: &orphans, mode, purge_due: &[], recommended: None };
         let sel = Selection {
             groups: [0, 1].into_iter().collect(),
             orphans: [0].into_iter().collect(),
@@ -852,7 +1024,7 @@ mod tests {
         let labels = HashMap::new();
         let rows: Vec<Row> = (0..groups.len()).map(Row::Group).collect();
         let mode = Mode::Delete { purge: false, trash_days: 15 };
-        let ctx = DeleteContext { groups: &groups, kernel_labels: &labels, origins: &HashMap::new(), orphans: &[], mode, purge_due: &[] };
+        let ctx = DeleteContext { groups: &groups, kernel_labels: &labels, origins: &HashMap::new(), orphans: &[], mode, purge_due: &[], recommended: None };
         let mut sel = Selection { groups: BTreeSet::new(), orphans: BTreeSet::new(), cursor: 0, offset: 0 };
         let frame = render(&ctx, &rows, &mut sel, &Estimate::Pending, (20, 120));
         assert!(frame.contains("n não fixos") && frame.contains("f fixos"));
@@ -869,7 +1041,7 @@ mod tests {
         let labels = HashMap::new();
         let rows: Vec<Row> = (0..groups.len()).map(Row::Group).collect();
         for (mode, enter) in [(Mode::TrashRestore, "enter restaura"), (Mode::TrashPurge, "enter revisa")] {
-            let ctx = DeleteContext { groups: &groups, kernel_labels: &labels, origins: &HashMap::new(), orphans: &[], mode, purge_due: &due };
+            let ctx = DeleteContext { groups: &groups, kernel_labels: &labels, origins: &HashMap::new(), orphans: &[], mode, purge_due: &due, recommended: None };
             let mut sel = Selection { groups: BTreeSet::new(), orphans: BTreeSet::new(), cursor: 0, offset: 0 };
             let frame = render(&ctx, &rows, &mut sel, &Estimate::Pending, (20, 120));
             assert_eq!(frame.matches('\n').count() + 1, 20);
@@ -891,7 +1063,7 @@ mod tests {
             origins: &origins,
             orphans: &[],
             mode: Mode::Delete { purge: false, trash_days: 15 },
-            purge_due: &[],
+            purge_due: &[], recommended: None,
         };
         let sel = Selection { groups: BTreeSet::new(), orphans: BTreeSet::new(), cursor: 0, offset: 0 };
         let (wide, _) = super::list_lines(&ctx, &rows, &sel, 120);
@@ -924,5 +1096,105 @@ mod tests {
     fn bytes_read_as_gib_or_mib() {
         assert_eq!(human_bytes(17 << 30), "17.0 GiB");
         assert_eq!(human_bytes(300 << 20), "300 MiB");
+    }
+
+    /// 2 na lixeira, 2 órfãos, um não fixo e um fixo, com o recomendado marcado.
+    fn space_screen(check: impl Fn(&DeleteContext<'_>, &[Row], &mut Selection)) {
+        let mut groups: Vec<crate::group::Group> = (1..=4).map(trashed_group).collect();
+        groups[0].members[0].snapshot.userdata = Some(serde_json::json!({"snapgroup-auto": "0"}));
+        groups[2].members[0].snapshot.userdata = Some(serde_json::json!({"snapgroup-auto": "1"}));
+        groups[3].members[0].snapshot.userdata = Some(serde_json::json!({"snapgroup-auto": "0"}));
+        let orphans: Vec<OrphanBackup> = (1..=2)
+            .map(|i| OrphanBackup {
+                label: format!("2026-05-0{i}T00:00:00Z"),
+                subvols: vec![format!("@_backup_{i}")],
+                bases: vec!["@".to_string()],
+                created: format!("2026-05-0{i} 00:00:00"),
+                backed_up: None,
+            })
+            .collect();
+        let due = [("em ~3d", false), ("vencida", true)]
+            .map(|(label, expired)| super::PurgeDue { label: label.to_string(), expired });
+        let plan = super::DeletePlan { groups: vec![0, 1, 2], orphans: vec![1] };
+        let ctx = DeleteContext {
+            groups: &groups,
+            kernel_labels: &HashMap::new(),
+            origins: &HashMap::new(),
+            orphans: &orphans,
+            mode: Mode::Space { trashed: 2 },
+            purge_due: &due,
+            recommended: Some(&plan),
+        };
+        let mut sel = Selection { groups: BTreeSet::new(), orphans: BTreeSet::new(), cursor: 0, offset: 0 };
+        sel.mark(&plan);
+        check(&ctx, &super::plan_rows(&ctx), &mut sel);
+    }
+
+    #[test]
+    fn space_cursor_walks_the_lines_in_the_order_they_show() {
+        space_screen(|ctx, rows, sel| {
+            assert_eq!(rows.len(), 6);
+            let mut last = 0;
+            for cursor in 0..rows.len() {
+                sel.cursor = cursor;
+                let (lines, at) = super::list_lines(ctx, rows, sel, 100);
+                assert!(at > last, "item {cursor} na linha {at}, depois da {last}");
+                let line = console::strip_ansi_codes(&lines[at]).into_owned();
+                let name = match rows[cursor] {
+                    Row::Group(i) => format!("Checkpoint {}", i + 1),
+                    Row::Orphan(i) => format!("2026-05-0{} 00:00", i + 1),
+                };
+                assert!(line.trim_start().starts_with('>') && line.contains(&name), "{line}");
+                assert_eq!(line.contains('■'), sel.has(rows[cursor]), "{line}");
+                last = at;
+            }
+        });
+    }
+
+    #[test]
+    fn space_screen_fits_and_says_there_is_no_undo() {
+        space_screen(|ctx, rows, sel| {
+            let gib = 1u64 << 30;
+            let est = Estimate::Ready {
+                trash: 138 * gib,
+                orphans: 121 * gib,
+                auto: 196 * gib,
+                fixed: 108 * gib,
+                metadata: 5 * gib,
+                scanned: 900 * gib,
+            };
+            let frame = render(ctx, rows, sel, &est, (30, 80));
+            let text = console::strip_ansi_codes(&frame).into_owned();
+            assert_eq!(text.matches('\n').count() + 1, 30);
+            for line in text.lines() {
+                assert!(line.chars().count() <= 80, "{line}");
+            }
+            assert!(text.contains("não dá para desfazer") && text.contains("4 de 6 itens marcados pela recomendação"));
+            assert!(text.contains("l lixeira") && text.contains("r recomendados"));
+            assert!(super::summary_text(ctx, sel, &est).ends_with("agora · não dá para desfazer"));
+        });
+    }
+
+    #[test]
+    fn space_trash_tells_the_fixed_ones_and_the_days_left() {
+        space_screen(|ctx, rows, sel| {
+            let (lines, _) = super::list_lines(ctx, rows, sel, 80);
+            let lines: Vec<String> = lines.iter().map(|l| console::strip_ansi_codes(l).into_owned()).collect();
+            let line = |name: &str| lines.iter().find(|l| l.contains(name)).unwrap();
+            assert!(line("Checkpoint 1").contains("fixo") && line("Checkpoint 1").contains("em ~3d"));
+            assert!(line("Checkpoint 2").contains("vencida"));
+            assert!(!line("Checkpoint 3").contains("fixo"));
+            // A coluna Purga é só da lixeira.
+            assert_eq!(lines.iter().filter(|l| l.contains("Purga")).count(), 1);
+        });
+    }
+
+    #[test]
+    fn space_review_lists_every_marked_item_and_nothing_else() {
+        space_screen(|ctx, _, sel| {
+            let titles: Vec<String> = super::review(ctx, sel).into_iter().map(|c| c.title).collect();
+            assert_eq!(titles.len(), 4);
+            assert!(titles.iter().all(|t| !t.contains("Checkpoint 4") && !t.contains("2026-05-01")));
+        });
     }
 }
