@@ -264,9 +264,17 @@ fn has_own_mark(s: &Snapshot) -> bool {
     s.userdata.as_ref().and_then(|u| u.as_object()).is_some_and(|u| u.keys().any(|key| key.starts_with("snapgroup")))
 }
 
-/// O que o snap-pac deixa: `pre` e `post` sob o cleanup `number`.
-pub fn is_snap_pac(group: &Group) -> bool {
-    group.members.iter().all(|m| m.snapshot.kind != "single" && m.snapshot.cleanup == "number")
+/// O snap-pac fez todos, segundo o `pacman.log` (`made`), e o Snapper ainda os
+/// trata como descartáveis. Um `pre`/`post` feito à mão é igual por fora, e um
+/// número pode ter sido usado de novo: por isso o log e o instante.
+pub fn is_snap_pac(group: &Group, made: &HashMap<(String, u32), i64>) -> bool {
+    const MAX_DRIFT: i64 = 300;
+    group.members.iter().all(|m| {
+        let logged = made.get(&(m.config.clone(), m.snapshot.number));
+        let date = crate::orphan::snapper_epoch(&m.snapshot.date);
+        m.snapshot.cleanup == "number"
+            && logged.zip(date).is_some_and(|(logged, date)| (logged - date).abs() <= MAX_DRIFT)
+    })
 }
 
 fn scan_all_groups() -> Result<Vec<Group>> {
@@ -429,7 +437,13 @@ mod tests {
             .map(|g| (g.id, g.members[0].config.as_str(), g.members.iter().map(|m| m.snapshot.number).collect()))
             .collect();
         assert_eq!(got, [(-1, "home", vec![7]), (-2, "root", vec![5, 6]), (-3, "home", vec![6])]);
-        assert_eq!(groups.iter().map(super::is_snap_pac).collect::<Vec<_>>(), [false, true, true]);
+        // Só o par do root está no log; o outro é igual por fora.
+        let at = crate::orphan::snapper_epoch("2026-11-01 10:00:00").unwrap();
+        let logged = |at: i64| [5, 6].map(|n| (("root".to_string(), n), at)).into();
+        let snap_pac = |made| groups.iter().map(|g| super::is_snap_pac(g, &made)).collect::<Vec<_>>();
+        assert_eq!(snap_pac(logged(at + 2)), [false, true, false]);
+        assert_eq!(snap_pac(logged(at - 86_400)), [false, false, false], "número usado de novo");
+        assert_eq!(snap_pac(std::collections::HashMap::new()), [false, false, false]);
     }
 
     #[test]

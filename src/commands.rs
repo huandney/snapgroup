@@ -2291,7 +2291,9 @@ struct SpaceTargets {
     /// Do Snapper, sem marca do snapgroup: pares do snap-pac e avulsos.
     snapper: Vec<Group>,
     snapper_ids: SubvolIds,
-    /// O snap-pac ainda faz os snapshots do pacman, e limpa os dele.
+    /// Um por item de `snapper`: o `pacman.log` prova que o snap-pac o fez.
+    snap_pac: Vec<bool>,
+    /// O snap-pac ainda pode fazer os snapshots do pacman, e limpa os dele.
     snap_pac_runs: bool,
     /// O resto: o Regret e o que as proteções tiraram dos órfãos.
     others: Vec<u64>,
@@ -2468,6 +2470,7 @@ impl SpaceTargets {
 
 fn space_targets(toplevel: &Path) -> Result<SpaceTargets> {
     let group::Listing { live: groups, trashed: all_trashed, foreign } = group::list_everything()?;
+    let foreign = on_the_root_disk(foreign)?;
     // Como na tela da lixeira: cada Regret leva junto as cópias escondidas.
     let trashed = with_hidden_duplicates(&dedup_trashed_regret_groups(&all_trashed), &all_trashed);
     let mut skipped = Vec::new();
@@ -2484,8 +2487,12 @@ fn space_targets(toplevel: &Path) -> Result<SpaceTargets> {
     let (orphans, orphan_ids) =
         keep_readable(orphans, |o| orphan_subvol_ids(o, toplevel), |o| o.subvols.join(" "), &mut skipped);
     let (snapper, snapper_ids) = keep_readable(foreign, foreign_subvol_ids, name, &mut skipped);
-    let snap_pac_runs = pacman_hooks::status(&pacman_hooks::Dirs::system_default()).snap_pac_runs();
+    let snap_pac_runs = pacman_hooks::snap_pac_may_run(&pacman_hooks::Dirs::system_default());
     let mounted: HashSet<u64> = btrfs::mounted_subvol_ids()?.into_iter().collect();
+    // Montado (`/mnt`, para copiar algo): em uso, então nem aparece.
+    let (snapper, snapper_ids) = drop_mounted(snapper, snapper_ids, &mounted);
+    let made = pacman_log::snap_pac_snapshots();
+    let snap_pac = snapper.iter().map(|g| group::is_snap_pac(g, &made)).collect();
     let subvols = btrfs::all_subvolumes(toplevel)?;
     // Um snapshot montado está em uso: conta como sistema.
     let mut claimed = mounted.clone();
@@ -2501,6 +2508,7 @@ fn space_targets(toplevel: &Path) -> Result<SpaceTargets> {
         orphan_ids,
         snapper,
         snapper_ids,
+        snap_pac,
         snap_pac_runs,
         others,
         mounted,
@@ -2509,14 +2517,64 @@ fn space_targets(toplevel: &Path) -> Result<SpaceTargets> {
     })
 }
 
-fn foreign_subvol_ids(g: &Group) -> Result<Vec<u64>> {
-    g.members
-        .iter()
-        .map(|m| {
+/// Uma config do Snapper pode estar em outro disco: os ids dela se confundiriam
+/// com os do disco de `/`, e apagar lá não libera nada aqui. O que não dá para
+/// abrir segue, e vai para `skipped` ao ler os ids.
+fn on_the_root_disk(mut foreign: Vec<Group>) -> Result<Vec<Group>> {
+    let root = btrfs::fs_id(Path::new("/"))?;
+    let mut other_disk: HashMap<String, bool> = HashMap::new();
+    for m in foreign.iter().flat_map(|g| &g.members) {
+        if !other_disk.contains_key(&m.config) {
             let base = snapper::config_subvolume(&m.config)?;
-            btrfs::subvol_id(&Path::new(&base).join(format!(".snapshots/{}/snapshot", m.snapshot.number)))
-        })
-        .collect()
+            other_disk.insert(m.config.clone(), btrfs::fs_id(Path::new(&base)).is_ok_and(|id| id != root));
+        }
+    }
+    foreign.retain(|g| g.members.iter().all(|m| !other_disk[&m.config]));
+    Ok(foreign)
+}
+
+fn drop_mounted(items: Vec<Group>, ids: SubvolIds, mounted: &HashSet<u64>) -> (Vec<Group>, SubvolIds) {
+    items.into_iter().zip(ids).filter(|(_, ids)| !ids.iter().any(|id| mounted.contains(id))).unzip()
+}
+
+fn foreign_path(m: &Member) -> Result<PathBuf> {
+    let base = snapper::config_subvolume(&m.config)?;
+    Ok(Path::new(&base).join(format!(".snapshots/{}/snapshot", m.snapshot.number)))
+}
+
+fn foreign_subvol_ids(g: &Group) -> Result<Vec<u64>> {
+    g.members.iter().map(|m| btrfs::subvol_id(&foreign_path(m)?)).collect()
+}
+
+/// Apaga um item do Snapper que o snapgroup não fez. O cleanup do Snapper pode
+/// levar um deles com a tela aberta, e até dar o número a outro snapshot: só sai
+/// o subvolume de `ids`, que nunca se repete, e o que já sumiu não é falha.
+fn delete_foreign(g: &Group, ids: &[u64]) -> (usize, Result<()>) {
+    let mut deleted = 0;
+    for (m, &id) in g.members.iter().zip(ids) {
+        let label = || format!("apagar {} #{}", m.config, m.snapshot.number);
+        let path = match foreign_path(m) {
+            Ok(path) => path,
+            Err(e) => return (deleted, Err(e.context(label()))),
+        };
+        // `Ok(false)` só quando com certeza não é ele: sem conseguir ler, para.
+        let still_there = || -> Result<bool> {
+            Ok(path.try_exists().with_context(label)? && btrfs::subvol_id(&path).with_context(label)? == id)
+        };
+        match still_there() {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) => return (deleted, Err(e)),
+        }
+        if let Err(e) = snapper::delete(&m.config, m.snapshot.number) {
+            if matches!(still_there(), Ok(false)) {
+                continue;
+            }
+            return (deleted, Err(e.context(label())));
+        }
+        deleted += 1;
+    }
+    (deleted, Ok(()))
 }
 
 /// Os itens com todos os tree ids lidos, e os ids. Um que falhe vai inteiro para
@@ -2544,7 +2602,7 @@ fn keep_readable<T>(
 /// `OLD_DAYS` dias, os não fixos além dos `KEEP_NEWEST` mais novos de cada fila
 /// (como na retenção, uma rajada do pacman não empurra os saves), os saves não
 /// fixos com mais de `OLD_DAYS` dias, menos o último, e o que o snap-pac deixou
-/// há mais de `OLD_DAYS` dias, se ele não roda mais. Fixos fora da lixeira,
+/// há mais de `OLD_DAYS` dias, se com certeza ele não roda mais. Fixos fora da lixeira,
 /// Regret, avulsos do Snapper, órfãos sem data e o que está montado ficam.
 /// Índices do plano: os grupos da lixeira, depois `groups`, depois `snapper`
 /// (ver `Mode::Space`).
@@ -2569,12 +2627,11 @@ fn recommend(t: &SpaceTargets, now: i64) -> DeletePlan {
     groups.extend(old.into_iter().map(|i| t.trashed.len() + i));
     // A data mais nova do par: um `post` recente segura os dois.
     let left_behind = |g: &Group| {
-        group::is_snap_pac(g)
-            && g.members.iter().all(|m| orphan::snapper_epoch(&m.snapshot.date).is_some_and(|epoch| epoch < oldest_kept))
+        g.members.iter().all(|m| orphan::snapper_epoch(&m.snapshot.date).is_some_and(|epoch| epoch < oldest_kept))
     };
     if !t.snap_pac_runs {
         let first = t.trashed.len() + t.groups.len();
-        let old = (0..t.snapper.len()).filter(|&i| left_behind(&t.snapper[i]) && unused(&t.snapper_ids[i]));
+        let old = (0..t.snapper.len()).filter(|&i| t.snap_pac[i] && left_behind(&t.snapper[i]) && unused(&t.snapper_ids[i]));
         groups.extend(old.map(|i| first + i));
     }
     let orphans = (0..t.orphans.len())
@@ -2622,8 +2679,8 @@ fn old_fixed(t: &SpaceTargets, plan: &DeletePlan, now: i64, freed: impl Fn(&[u64
 }
 
 /// O snapshot do Snapper como a lista o mostra: a pasta no nome, e quem o fez.
-fn describe_foreign(g: &mut Group) -> &'static str {
-    let origin = if group::is_snap_pac(g) { "snap-pac" } else { "Snapper" };
+fn describe_foreign(g: &mut Group, snap_pac: bool) -> &'static str {
+    let origin = if snap_pac { "snap-pac" } else { "Snapper" };
     let first = &mut g.members[0];
     let base = snapper::config_subvolume(&first.config).unwrap_or_else(|_| first.config.clone());
     first.snapshot.description = format!("{base}  {}", first.snapshot.description.trim());
@@ -2649,8 +2706,8 @@ fn space_clean(
     let mut kinds = vec![Kind::Trash; trashed];
     kinds.extend(groups[trashed..].iter().map(checkpoint_kind));
     let snapper = t.snapper.len();
-    for mut g in t.snapper {
-        origins.insert(g.id, describe_foreign(&mut g).to_string());
+    for (mut g, snap_pac) in t.snapper.into_iter().zip(t.snap_pac) {
+        origins.insert(g.id, describe_foreign(&mut g, snap_pac).to_string());
         kernel_labels.insert(g.id, "—".to_string());
         kinds.push(Kind::Snapper);
         groups.push(g);
@@ -2693,6 +2750,9 @@ fn space_clean(
         },
         |i| {
             progress.step();
+            if estimator.kinds[i] == Kind::Snapper {
+                return delete_foreign(&groups[i], &estimator.group_ids[i]);
+            }
             delete_group_members(&groups[i])
         },
     );
@@ -3205,6 +3265,7 @@ mod tests {
             orphan_ids: Vec::new(),
             snapper: vec![space_group(-1, "0")],
             snapper_ids: vec![vec![5]],
+            snap_pac: vec![false],
             snap_pac_runs: false,
             others: vec![4],
             mounted: HashSet::new(),
@@ -3274,6 +3335,7 @@ mod tests {
             orphan_ids: vec![vec![21], vec![22], vec![23]],
             snapper: Vec::new(),
             snapper_ids: Vec::new(),
+            snap_pac: Vec::new(),
             snap_pac_runs: false,
             others: vec![30],
             mounted: HashSet::new(),
@@ -3329,6 +3391,66 @@ mod tests {
         assert_eq!(recommend(&targets, now).groups, [0, 1, 2 + 5, 2 + 7, 2 + 8]);
     }
 
+    /// O caminho real do Snapper, num btrfs descartável. Precisa de uma config só,
+    /// apontando para ele, que o `snapper` do PATH enxergue. Sem as variáveis não
+    /// roda, e recusa qualquer outra config.
+    #[test]
+    #[ignore = "precisa de root, SNAPG_TEST_BTRFS e SNAPG_TEST_SNAPPER (a única config do Snapper)"]
+    fn foreign_items_leave_for_real_and_a_vanished_one_does_not_stop() {
+        use std::path::Path;
+        let (Ok(top), Ok(config)) = (std::env::var("SNAPG_TEST_BTRFS"), std::env::var("SNAPG_TEST_SNAPPER")) else {
+            eprintln!("sem SNAPG_TEST_SNAPPER: não rodou");
+            return;
+        };
+        assert_eq!(crate::snapper::list_configs().unwrap(), std::slice::from_ref(&config));
+        assert_eq!(crate::snapper::config_subvolume(&config).unwrap(), top);
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("snapper").args(["-c", &config]).args(args).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let pair = || {
+            let pre = run(&["create", "-t", "pre", "-c", "number", "-p"]);
+            let post = run(&["create", "-t", "post", "--pre-number", &pre, "-c", "number", "-p"]);
+            [pre, post]
+        };
+        let (gone, kept) = (pair(), pair());
+        let foreign = crate::group::list_everything().unwrap().foreign;
+        assert_eq!(foreign.len(), 2);
+        let of = |pair: &[String; 2]| {
+            let number = pair[0].parse::<u32>().unwrap();
+            foreign.iter().find(|g| g.members[0].snapshot.number == number).unwrap()
+        };
+        let ids = |g: &Group| super::foreign_subvol_ids(g).unwrap();
+        let (gone_group, kept_group) = (of(&gone), of(&kept));
+        assert_eq!((gone_group.members.len(), kept_group.members.len()), (2, 2));
+        let (gone_ids, kept_ids) = (ids(gone_group), ids(kept_group));
+
+        // Outro disco: não entra no `space` de `/`.
+        assert_ne!(crate::btrfs::fs_id(Path::new(&top)).unwrap(), crate::btrfs::fs_id(Path::new("/")).unwrap());
+        assert!(super::on_the_root_disk(crate::group::list_everything().unwrap().foreign).unwrap().is_empty());
+
+        // O cleanup levou o `pre`: o `post` sai, sem erro.
+        run(&["delete", &gone[0]]);
+        let (deleted, result) = super::delete_foreign(gone_group, &gone_ids);
+        assert!(result.is_ok() && deleted == 1, "{deleted} {result:?}");
+        // Número de outro subvolume: não é tocado.
+        let (deleted, result) = super::delete_foreign(kept_group, &[u64::MAX, u64::MAX]);
+        assert!(result.is_ok() && deleted == 0);
+        assert_eq!(crate::group::list_everything().unwrap().foreign.len(), 1);
+        let (deleted, result) = super::delete_foreign(kept_group, &kept_ids);
+        assert!(result.is_ok() && deleted == 2, "{deleted} {result:?}");
+        assert!(crate::group::list_everything().unwrap().foreign.is_empty());
+        assert_eq!(super::delete_foreign(kept_group, &kept_ids).0, 0);
+    }
+
+    #[test]
+    fn mounted_snapper_items_are_not_offered() {
+        let items = vec![space_group(-1, "0"), space_group(-2, "0")];
+        let (kept, ids) = super::drop_mounted(items, vec![vec![40, 41], vec![42]], &HashSet::from([41]));
+        assert_eq!((kept.len(), kept[0].id, ids), (1, -2, vec![vec![42]]));
+    }
+
     #[test]
     fn only_old_snap_pac_leftovers_are_recommended() {
         let foreign = |kinds: &[&str], cleanup: &str, date: &str| {
@@ -3347,11 +3469,12 @@ mod tests {
             foreign(&["pre", "post"], "number", "1970-01-10 10:00:00"),
             foreign(&["pre", "post"], "number", "1970-04-05 10:00:00"), // recente
             foreign(&["single"], "", "1970-01-10 10:00:00"),            // avulso
-            foreign(&["single"], "number", "1970-01-10 10:00:00"),      // avulso
+            foreign(&["pre", "post"], "number", "1970-01-10 10:00:00"), // fora do log
             foreign(&["pre"], "number", "sem data"),
             foreign(&["pre"], "number", "1970-01-10 10:00:00"), // montado
         ];
         targets.snapper_ids = (40..46).map(|id| vec![id]).collect();
+        targets.snap_pac = vec![true, true, false, false, true, true];
         targets.mounted = HashSet::from([45]);
         let now = 100 * 86_400;
         let plan = recommend(&targets, now);

@@ -217,7 +217,7 @@ fn local_datetime(epoch: i64) -> String {
 }
 
 /// `2026-04-30 17:32:41 -0400` (formato do `btrfs subvolume show`) em epoch.
-fn creation_epoch(created: &str) -> Option<i64> {
+pub fn creation_epoch(created: &str) -> Option<i64> {
     let mut parts = created.split_whitespace();
     let (date, time, zone) = (parts.next()?, parts.next()?, parts.next()?);
     let (y, m, day) = parse_date(date)?;

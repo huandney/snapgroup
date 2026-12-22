@@ -78,6 +78,33 @@ pub fn status(dirs: &Dirs) -> Status {
     Status { snapg: state(dirs, OWN_HOOK), snap_pac }
 }
 
+/// Para quem vai apagar o que o snap-pac fez: na dúvida, ele roda. Além dos
+/// arquivos do pacote, olha as pastas de hooks, onde aparece uma variante
+/// (`snap-pac-git`) ou um hook posto à mão.
+pub fn snap_pac_may_run(dirs: &Dirs) -> bool {
+    if status(dirs).snap_pac_runs() {
+        return true;
+    }
+    for dir in [&dirs.system, &dirs.overrides] {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            // Sem a pasta do usuário não há override; a do sistema sempre existe.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir == &dirs.overrides => continue,
+            Err(_) => return true,
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return true;
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.contains("snap-pac") && name.ends_with(".hook") && runs(state(dirs, &name)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Hooks do pacote snap-pac, pelos arquivos que o pacman diz que são dele (um
 /// rename numa atualização do snap-pac continua coberto). Vazio sem snap-pac.
 /// `pacman -Q` só lê o banco: roda inclusive de dentro de um hook.
@@ -203,7 +230,7 @@ fn unmask(dirs: &Dirs, name: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Dirs, HookState, OWN_HOOK, Status, disable, enable, hook_names, state};
+    use super::{Dirs, HookState, OWN_HOOK, Status, disable, enable, hook_names, snap_pac_may_run, state};
     use std::fs;
     use std::os::unix::fs::symlink;
 
@@ -226,6 +253,24 @@ mod tests {
             snapg: state(dirs, OWN_HOOK),
             snap_pac: [PRE, POST].iter().map(|n| (n.to_string(), state(dirs, n))).collect(),
         }
+    }
+
+    #[test]
+    fn snap_pac_counts_as_running_unless_every_hook_is_off() {
+        let d = dirs("may-run");
+        // O pacman não conhece estes arquivos, como os de uma variante.
+        assert!(snap_pac_may_run(&d));
+        fs::create_dir_all(&d.overrides).unwrap();
+        symlink("/dev/null", d.overrides.join(PRE)).unwrap();
+        assert!(snap_pac_may_run(&d), "falta desligar o post");
+        symlink("/dev/null", d.overrides.join(POST)).unwrap();
+        assert!(!snap_pac_may_run(&d));
+        fs::write(d.overrides.join("50-snap-pac-meu.hook"), "[Trigger]\n").unwrap();
+        assert!(snap_pac_may_run(&d), "hook do usuário");
+        fs::remove_dir_all(&d.system).unwrap();
+        fs::remove_file(d.overrides.join("50-snap-pac-meu.hook")).unwrap();
+        assert!(snap_pac_may_run(&d), "sem ler a pasta, não dá para afirmar");
+        let _ = fs::remove_dir_all(d.overrides.parent().unwrap());
     }
 
     #[test]
