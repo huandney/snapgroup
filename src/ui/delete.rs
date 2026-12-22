@@ -1,7 +1,7 @@
 //! Tela do `snapg delete`: checkpoints e backups órfãos numa lista só, com o
 //! espaço que a seleção libera no topo, recalculado a cada marcação. A lixeira
 //! (`snapg trash`) usa a mesma tela, só com checkpoints, e o `snapg space` a
-//! abre com a lixeira junto e a recomendação já marcada.
+//! abre com a lixeira junto, depois da confirmação direta dos recomendados.
 
 use crate::group::{self, Group, GroupId};
 use crate::orphan::OrphanBackup;
@@ -95,7 +95,7 @@ pub(crate) struct DeleteContext<'a> {
     pub(crate) mode: Mode,
     /// Um por grupo da lixeira, na ordem de `groups`; vazio no `delete`.
     pub(crate) purge_due: &'a [PurgeDue],
-    /// O que abre marcado e a tecla `r` remarca. Só no `space`.
+    /// O que a confirmação direta apaga e a tecla `r` marca. Só no `space`.
     pub(crate) recommended: Option<&'a DeletePlan>,
 }
 
@@ -203,11 +203,137 @@ pub(crate) fn select_delete_plan(
         bail!("snapg delete precisa de um terminal (use -y para o checkpoint mais recente)");
     }
     let _alt = AltScreen::enter();
-    let rows = plan_rows(ctx);
+    pick_and_review(ctx, Selection { groups: BTreeSet::new(), orphans: BTreeSet::new(), cursor: 0, offset: 0 }, estimate)
+}
+
+/// `snapg space`: com `confirm`, pergunta direto pelos recomendados, e "Ver a
+/// lista" abre a lista com eles marcados. Sem, a lista abre vazia. Chamado só
+/// depois de uma tecla no relatório, então há um terminal.
+pub(crate) fn select_space_plan(
+    ctx: &DeleteContext<'_>,
+    confirm: bool,
+    estimate: &mut dyn FnMut(&BTreeSet<usize>, &BTreeSet<usize>) -> Estimate,
+) -> Result<Option<DeletePlan>> {
+    let _alt = AltScreen::enter();
     let mut sel = Selection { groups: BTreeSet::new(), orphans: BTreeSet::new(), cursor: 0, offset: 0 };
-    if let Some(plan) = ctx.recommended {
+    if let Some(plan) = ctx.recommended.filter(|_| confirm) {
         sel.mark(plan);
     }
+    // Vazia também quando outro processo apagou os recomendados no meio.
+    if sel.is_empty() {
+        return pick_and_review(ctx, sel, estimate);
+    }
+    match confirm_recommended(ctx, &sel, estimate)? {
+        Answer::Yes => Ok(ctx.recommended.cloned()),
+        Answer::No => Ok(None),
+        Answer::List => pick_and_review(ctx, sel, estimate),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Answer {
+    No,
+    Yes,
+    List,
+}
+
+const ANSWERS: [(Answer, &str); 3] = [(Answer::No, "Não"), (Answer::Yes, "Sim"), (Answer::List, "Ver a lista")];
+
+/// "Apagar de vez os 99 recomendados?", com o cursor em "Não". Redesenha quando
+/// a leitura do disco termina.
+fn confirm_recommended(
+    ctx: &DeleteContext<'_>,
+    sel: &Selection,
+    estimate: &mut dyn FnMut(&BTreeSet<usize>, &BTreeSet<usize>) -> Estimate,
+) -> Result<Answer> {
+    let term = Term::stdout();
+    let _input = InputMode::enter()?;
+    let _ = term.hide_cursor();
+    let mut at = 0;
+    let mut drawn: Option<(usize, bool, (u16, u16))> = None;
+    let answer = loop {
+        let est = estimate(&sel.groups, &sel.orphans);
+        let state = (at, matches!(est, Estimate::Pending), term.size());
+        if drawn != Some(state) {
+            let body: Vec<String> =
+                confirm_lines(ctx, sel, &est, at).into_iter().map(|line| format!("{line}\x1b[K")).collect();
+            term.write_str(&format!("\x1b[H{}\x1b[J", body.join("\n"))).context("desenhar a tela")?;
+            drawn = Some(state);
+        }
+        if !key_ready(150)? {
+            continue;
+        }
+        match term.read_key_raw().context("ler tecla")? {
+            Key::ArrowLeft | Key::ArrowUp => at = at.saturating_sub(1),
+            Key::ArrowRight | Key::ArrowDown => at = (at + 1).min(ANSWERS.len() - 1),
+            Key::Tab => at = (at + 1) % ANSWERS.len(),
+            Key::Enter => break ANSWERS[at].0,
+            Key::Escape | Key::CtrlC | Key::Char('q') => break Answer::No,
+            _ => {}
+        }
+    };
+    let _ = term.show_cursor();
+    Ok(answer)
+}
+
+fn confirm_lines(ctx: &DeleteContext<'_>, sel: &Selection, est: &Estimate, at: usize) -> Vec<String> {
+    let marked = sel.groups.len() + sel.orphans.len();
+    let what = if marked == 1 { "o item recomendado".to_string() } else { format!("os {marked} recomendados") };
+    let (freed, sizes) = match est {
+        Estimate::Pending => ("calculando o espaço…".to_string(), None),
+        Estimate::Unavailable(_) => ("espaço indisponível".to_string(), None),
+        Estimate::Ready { trash, orphans, auto, fixed, .. } => (
+            format!("libera {}", human_bytes(trash + orphans + auto + fixed)),
+            Some([*trash, *orphans, *auto]),
+        ),
+    };
+    let trashed = ctx.mode.trashed();
+    let in_trash = sel.groups.iter().filter(|&&i| i < trashed).count();
+    let fixed = sel.groups.iter().filter(|&&i| i < trashed && !group::is_auto(&ctx.groups[i])).count();
+    let fixed = match fixed {
+        0 => String::new(),
+        1 => ", 1 fixo".to_string(),
+        n => format!(", {n} fixos"),
+    };
+    let kinds = [
+        (Paint::Trash, "lixeira", in_trash, fixed),
+        (Paint::Now, "backups órfãos", sel.orphans.len(), String::new()),
+        (Paint::Purge, "não fixos", sel.groups.len() - in_trash, String::new()),
+    ];
+    let mut out = vec![
+        format!("{PAGE_INDENT}{} {}", style("SnapGroup").color256(214).bold(), style(DISPLAY_VERSION).dim()),
+        format!("{PAGE_INDENT}{} {}", title("▪"), title(ctx.mode.title())),
+        String::new(),
+        format!("{CONTENT_INDENT}{}  {freed}", style(format!("Apagar de vez {what}?")).bold()),
+        format!("{CONTENT_INDENT}{}", style("sem lixeira, não dá para desfazer").red()),
+        String::new(),
+    ];
+    for (i, (kind, name, count, note)) in kinds.into_iter().enumerate().filter(|(_, (_, _, count, _))| *count > 0) {
+        let size = sizes.map_or(String::new(), |sizes| human_bytes(sizes[i]));
+        out.push(format!(
+            "{CONTENT_INDENT}{} {name:<20}{size:>10}   {}",
+            paint("■".to_string(), kind),
+            style(format!("{}{note}", items_text(count))).dim()
+        ));
+    }
+    out.push(String::new());
+    let answers: Vec<String> = ANSWERS
+        .iter()
+        .enumerate()
+        .map(|(i, (_, text))| if i == at { style(format!("> {text}")).bold().to_string() } else { format!("  {text}") })
+        .collect();
+    out.push(format!("{CONTENT_INDENT}{}", answers.join("    ")));
+    out.push(String::new());
+    out.push(format!("{CONTENT_INDENT}{}", style("←/→ escolhe · enter confirma · esc sai").dim()));
+    out
+}
+
+fn pick_and_review(
+    ctx: &DeleteContext<'_>,
+    mut sel: Selection,
+    estimate: &mut dyn FnMut(&BTreeSet<usize>, &BTreeSet<usize>) -> Estimate,
+) -> Result<Option<DeletePlan>> {
+    let rows = plan_rows(ctx);
     let prompt = |sel: &Selection| match ctx.mode {
         Mode::Space { .. } => format!("Apagar {}?", items_text(sel.groups.len() + sel.orphans.len())),
         _ => "Apagar?".to_string(),
@@ -1186,6 +1312,26 @@ mod tests {
             assert!(!line("Checkpoint 3").contains("fixo"));
             // A coluna Purga é só da lixeira.
             assert_eq!(lines.iter().filter(|l| l.contains("Purga")).count(), 1);
+        });
+    }
+
+    #[test]
+    fn direct_confirmation_starts_on_no_and_counts_what_leaves() {
+        space_screen(|ctx, _, sel| {
+            let gib = 1u64 << 30;
+            let est =
+                Estimate::Ready { trash: 81 * gib, orphans: 17 * gib, auto: 22 * gib, fixed: 0, metadata: 0, scanned: 900 * gib };
+            let plain = |est: &Estimate, at| {
+                console::strip_ansi_codes(&super::confirm_lines(ctx, sel, est, at).join("\n")).into_owned()
+            };
+            assert_eq!(super::ANSWERS[0].0, super::Answer::No);
+            let text = plain(&est, 0);
+            assert!(text.contains("Apagar de vez os 4 recomendados?  libera 120.0 GiB"), "{text}");
+            assert!(text.contains("> Não      Sim") && text.contains("não dá para desfazer"), "{text}");
+            assert!(text.contains("81.0 GiB   2 itens, 1 fixo") && text.contains("22.0 GiB   1 item"), "{text}");
+            assert!(text.lines().all(|l| l.chars().count() <= 60), "{text}");
+            let text = plain(&Estimate::Pending, 1);
+            assert!(text.contains("calculando") && text.contains("> Sim") && !text.contains("GiB"), "{text}");
         });
     }
 

@@ -2297,7 +2297,7 @@ struct SpaceTargets {
 
 /// `snapg space`: divide o disco entre o sistema atual e cada tipo de snapshot,
 /// recomenda o que apagar e mostra os itens que mais liberam. Só lê e imprime;
-/// num terminal, Enter abre a lista de `space_clean`.
+/// num terminal, Enter confirma os recomendados e `e` abre a lista (`space_clean`).
 pub fn space() -> Result<()> {
     let (total, free) = disk_bytes(Path::new("/")).context("ler o tamanho do disco")?;
     // A leitura demora: num terminal, o disco aparece antes dela.
@@ -2347,7 +2347,11 @@ pub fn space() -> Result<()> {
         Err(e) => space_ui::print_unavailable(e, &report),
     }
     space_ui::print_skipped(&targets.skipped);
-    if rescue || targets.is_empty() || !space_ui::wait_enter(plan != DeletePlan::default())? {
+    if rescue || targets.is_empty() {
+        return Ok(());
+    }
+    let next = space_ui::wait_choice(plan != DeletePlan::default())?;
+    if next == space_ui::Next::Quit {
         return Ok(());
     }
 
@@ -2361,7 +2365,7 @@ pub fn space() -> Result<()> {
         let fresh = space_targets(toplevel)?;
         // Sem a leitura, a tela tenta de novo em segundo plano.
         let map = scanned.ok().filter(|map| map.is_recent() && map.matches(&fresh.all));
-        space_clean(&device, toplevel, fresh, map)
+        space_clean(&device, toplevel, fresh, map, next)
     })
 }
 
@@ -2539,8 +2543,14 @@ fn recommended_slices(t: &SpaceTargets, plan: &DeletePlan, freed: impl Fn(&[u64]
     )
 }
 
-/// Lista com a recomendação marcada → revisão → apagar de vez.
-fn space_clean(device: &str, toplevel: &Path, t: SpaceTargets, map: Option<space::SpaceMap>) -> Result<()> {
+/// Confirmação dos recomendados, ou lista → revisão, e apaga de vez.
+fn space_clean(
+    device: &str,
+    toplevel: &Path,
+    t: SpaceTargets,
+    map: Option<space::SpaceMap>,
+    next: space_ui::Next,
+) -> Result<()> {
     let plan = recommend(&t, epoch_now()?);
     let trashed = t.trashed.len();
     let prune_days = config::load().trash_prune_days;
@@ -2570,7 +2580,8 @@ fn space_clean(device: &str, toplevel: &Path, t: SpaceTargets, map: Option<space
         purge_due: &purge_due,
         recommended: Some(&plan),
     };
-    let Some(chosen) = delete_ui::select_delete_plan(&ctx, &mut |g, o| estimator.estimate(g, o))? else {
+    let confirm = next == space_ui::Next::Recommended;
+    let Some(chosen) = delete_ui::select_space_plan(&ctx, confirm, &mut |g, o| estimator.estimate(g, o))? else {
         snapshots::print_delete_cancelled();
         return Ok(());
     };

@@ -112,19 +112,30 @@ pub(crate) fn print_report(report: &Report) {
     }
 }
 
-/// Espera a decisão depois do relatório: `true` = Enter. Sem terminal nas duas
-/// pontas não há quem responda, e o comando só imprime.
-pub(crate) fn wait_enter(recommends: bool) -> Result<bool> {
+/// O que fazer depois do relatório.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Next {
+    /// Confirmar os recomendados, sem passar pela lista.
+    Recommended,
+    /// Abrir a lista sem nada marcado.
+    List,
+    Quit,
+}
+
+/// Espera a decisão depois do relatório. Sem terminal nas duas pontas não há
+/// quem responda, e o comando só imprime.
+pub(crate) fn wait_choice(recommends: bool) -> Result<Next> {
     let term = Term::stdout();
     if !term.is_term() || unsafe { libc::isatty(libc::STDIN_FILENO) } != 1 {
-        return Ok(false);
+        return Ok(Next::Quit);
     }
-    let enter = if recommends { "enter revisa e apaga" } else { "enter abre a lista mesmo assim" };
-    println!("\n{CONTENT_INDENT}{}", style(format!("{enter} · esc sai")).dim());
+    let keys = if recommends { "enter apaga os recomendados · e escolhe item por item" } else { "enter escolhe item por item" };
+    println!("\n{CONTENT_INDENT}{}", style(format!("{keys} · esc sai")).dim());
     loop {
         match term.read_key().context("ler tecla")? {
-            Key::Enter => return Ok(true),
-            Key::Escape | Key::Char('q') => return Ok(false),
+            Key::Enter if recommends => return Ok(Next::Recommended),
+            Key::Enter | Key::Char('e') => return Ok(Next::List),
+            Key::Escape | Key::Char('q') => return Ok(Next::Quit),
             _ => continue,
         }
     }
