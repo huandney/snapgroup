@@ -217,6 +217,11 @@ pub fn list_trashed_groups() -> Result<Vec<Group>> {
     Ok(scan_all_groups()?.into_iter().filter(is_trashed).collect())
 }
 
+/// Vivos e da lixeira numa leitura só do Snapper.
+pub fn list_live_and_trashed() -> Result<(Vec<Group>, Vec<Group>)> {
+    Ok(scan_all_groups()?.into_iter().partition(|g| !is_trashed(g)))
+}
+
 fn scan_all_groups() -> Result<Vec<Group>> {
     let configs = snapper::list_configs()?;
     let mut by_id: HashMap<GroupId, Vec<Member>> = HashMap::new();

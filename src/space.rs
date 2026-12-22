@@ -15,8 +15,9 @@
 
 use anyhow::{Result, bail};
 use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
@@ -54,6 +55,36 @@ const FILE_EXTENT_INLINE: u8 = 0;
 const THREADS: usize = 32;
 const BATCH: usize = 32 * 1024;
 const ATTEMPTS: usize = 3;
+const MAX_AGE: Duration = Duration::from_secs(60);
+/// Mapas com chave de endereço ou índice: são milhões de consultas, e o hash
+/// padrão, feito para chave que vem de fora, custa mais que o resto da conta.
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<MixHasher>>;
+
+#[derive(Default)]
+struct MixHasher(u64);
+
+impl Hasher for MixHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(u64::from(byte));
+        }
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.write_u64(u64::from(value));
+    }
+
+    /// Os endereços são múltiplos de 4 KiB: o xor traz os bits altos, onde a
+    /// multiplicação espalha, para os baixos, que escolhem a posição.
+    fn write_u64(&mut self, value: u64) {
+        let mixed = (self.0.rotate_left(5) ^ value).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = mixed ^ (mixed >> 32);
+    }
+}
 
 /// Bloco que não bate com o que o ponteiro prometia: o btrfs reaproveitou o
 /// endereço depois de um commit durante a leitura. A varredura recomeça.
@@ -90,6 +121,7 @@ pub struct SpaceMap {
     /// (conjunto como bitset sobre `root_index`, bytes de dados, bytes de metadados)
     usage: Vec<(Box<[u64]>, u64, u64)>,
     pub stats: ScanStats,
+    taken: Instant,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -99,6 +131,20 @@ pub struct Freed {
 }
 
 impl SpaceMap {
+    /// A leitura viu exatamente os subvolumes de `listed`. Um que ela não viu
+    /// contaria zero, e o que os outros dividem com ele pareceria livre.
+    pub fn matches(&self, listed: &BTreeSet<u64>) -> bool {
+        let seen: BTreeSet<u64> =
+            self.root_index.keys().copied().filter(|id| (FIRST_FREE..=LAST_FREE).contains(id)).collect();
+        seen == *listed
+    }
+
+    /// Os arquivos mudam sem mudar a lista de subvolumes: depois de um tempo,
+    /// só outra leitura vale.
+    pub fn is_recent(&self) -> bool {
+        self.taken.elapsed() < MAX_AGE
+    }
+
     /// Bytes que saem do disco se todos os `tree_ids` forem apagados. Ids
     /// desconhecidos são ignorados.
     pub fn freed(&self, tree_ids: &[u64]) -> Freed {
@@ -137,6 +183,7 @@ pub fn scan(device: &Path) -> Result<SpaceMap> {
 }
 
 fn scan_once(device: &Path) -> Result<SpaceMap> {
+    let taken = Instant::now();
     let disk = Disk::open(device)?;
     let roots = disk.fs_roots()?;
     let live: Vec<&Root> = roots.iter().filter(|r| r.refs > 0).collect();
@@ -145,7 +192,7 @@ fn scan_once(device: &Path) -> Result<SpaceMap> {
     let words = live.len().div_ceil(64).max(1);
     let mut sets = Interner::new(words);
     let mut root_index = HashMap::new();
-    let mut by_level: Vec<HashMap<u64, Pending>> = (0..8).map(|_| HashMap::new()).collect();
+    let mut by_level: Vec<FastMap<u64, Pending>> = (0..8).map(|_| FastMap::default()).collect();
     for (i, root) in live.iter().enumerate() {
         root_index.insert(root.id, i);
         let single = sets.single(i);
@@ -154,8 +201,8 @@ fn scan_once(device: &Path) -> Result<SpaceMap> {
     }
 
     let meta_mult = disk.metadata_copies();
-    let mut meta_by_set: HashMap<u32, u64> = HashMap::new();
-    let mut extents: HashMap<u64, (u32, u64)> = HashMap::new();
+    let mut meta_by_set: FastMap<u32, u64> = FastMap::default();
+    let mut extents: FastMap<u64, (u32, u64)> = FastMap::default();
     let mut blocks = 0;
     let mut reading = Duration::ZERO;
     for level in (0..by_level.len()).rev() {
@@ -183,7 +230,7 @@ fn scan_once(device: &Path) -> Result<SpaceMap> {
         }
     }
 
-    let mut data_by_set: HashMap<u32, u64> = HashMap::new();
+    let mut data_by_set: FastMap<u32, u64> = FastMap::default();
     let mut data_bytes = 0;
     for (set, bytes) in extents.values() {
         *data_by_set.entry(*set).or_default() += bytes;
@@ -208,6 +255,7 @@ fn scan_once(device: &Path) -> Result<SpaceMap> {
         root_index,
         words,
         usage,
+        taken,
         stats: ScanStats {
             subvolumes: live.len(),
             dead_subvolumes,
@@ -232,7 +280,7 @@ struct Pending {
 
 fn merge_pending(
     sets: &mut Interner,
-    level: &mut HashMap<u64, Pending>,
+    level: &mut FastMap<u64, Pending>,
     bytenr: u64,
     set: u32,
     generation: Option<u64>,
@@ -310,12 +358,12 @@ struct Interner {
     words: usize,
     sets: Vec<Box<[u64]>>,
     index: HashMap<Box<[u64]>, u32>,
-    unions: HashMap<(u32, u32), u32>,
+    unions: FastMap<(u32, u32), u32>,
 }
 
 impl Interner {
     fn new(words: usize) -> Self {
-        Self { words, sets: Vec::new(), index: HashMap::new(), unions: HashMap::new() }
+        Self { words, sets: Vec::new(), index: HashMap::new(), unions: FastMap::default() }
     }
 
     fn intern(&mut self, set: Box<[u64]>) -> u32 {
@@ -793,6 +841,13 @@ mod tests {
         let free_before = free();
         let device = crate::btrfs::fs_device(top.to_str().unwrap()).unwrap();
         let map = super::scan(Path::new(&device)).unwrap();
+        let listed = || crate::btrfs::all_subvolumes(&top).unwrap().into_iter().map(|(id, _)| id).collect();
+        assert!(map.is_recent() && map.matches(&listed()));
+        run(&["btrfs", "subvolume", "snapshot", "-r", "sp_live", "sp_novo"]);
+        assert!(!map.matches(&listed()), "checkpoint criado depois da leitura");
+        run(&["btrfs", "subvolume", "delete", "sp_novo"]);
+        run(&["btrfs", "subvolume", "sync", "."]);
+        assert!(map.matches(&listed()));
         let only_s1 = map.freed(&[s1]);
         let both = map.freed(&[s1, s2]);
         assert_eq!(only_s1.data, 8 << 20, "s1 sozinho libera só o \"a\" antigo");

@@ -21,6 +21,10 @@ pub struct OrphanBackup {
     pub bases: Vec<String>,
     /// Instante do backup do primeiro membro, hora local (ex: "2026-04-30 17:32:41").
     pub created: String,
+    /// Instante do backup mais novo da linha, só quando todos os nomes o
+    /// gravam. O nascimento do subvolume, que `created` mostra na falta do nome,
+    /// é o do sistema antigo e não diz há quanto tempo o backup existe.
+    pub backed_up: Option<i64>,
 }
 
 /// Um restore cria um backup por subvolume, com segundos de diferença (o do
@@ -33,6 +37,8 @@ struct Candidate {
     label: String,
     created: String,
     epoch: Option<i64>,
+    /// `epoch` veio do nome, não do nascimento do subvolume.
+    dated: bool,
 }
 
 /// Órfãos das `bases` (subvols das configs do Snapper) sob o top-level montado
@@ -54,12 +60,13 @@ pub fn find(toplevel: &Path, bases: &[String]) -> Result<Vec<OrphanBackup>> {
         }
         // O backup é o subvolume antigo renomeado: a data de criação do btrfs é
         // a de quando ele nasceu, não a do backup. O nome guarda o instante real.
-        let epoch = label_epoch(&label).or_else(|| {
+        let from_label = label_epoch(&label);
+        let epoch = from_label.or_else(|| {
             let created = btrfs::subvol_creation_time(&toplevel.join(&name)).ok()?;
             creation_epoch(&created)
         });
         let created = epoch.map(local_datetime).unwrap_or_default();
-        kept.push(Candidate { base, name, label, created, epoch });
+        kept.push(Candidate { base, name, label, created, epoch, dated: from_label.is_some() });
     }
     Ok(group_by_time(kept, bases))
 }
@@ -122,6 +129,7 @@ fn group_by_time(mut items: Vec<Candidate>, bases: &[String]) -> Vec<OrphanBacku
             OrphanBackup {
                 label: members[0].label.clone(),
                 created: members[0].created.clone(),
+                backed_up: members.iter().map(|m| m.epoch.filter(|_| m.dated)).collect::<Option<Vec<_>>>().and_then(|e| e.into_iter().max()),
                 subvols: members.into_iter().map(|m| m.name).collect(),
                 bases: present,
             }
@@ -145,16 +153,23 @@ fn label_epoch(label: &str) -> Option<i64> {
     local_epoch(y, m, d, hh, mm, ss)
 }
 
+/// `YYYY-MM-DD`. Sem a conferência, `20-12-2026` viraria o ano 20, e o `mktime`
+/// aceitaria: um backup de ontem passaria por antigo.
 fn parse_date(date: &str) -> Option<(i64, i64, i64)> {
     let mut d = date.split('-').map(|v| v.parse::<i64>().ok());
     let parsed = (d.next()??, d.next()??, d.next()??);
-    d.next().is_none().then_some(parsed)
+    let (_, month, day) = parsed;
+    let four_digit_year = date.find('-') == Some(4) && date.as_bytes()[0].is_ascii_digit();
+    let valid = four_digit_year && (1..=12).contains(&month) && (1..=31).contains(&day);
+    (valid && d.next().is_none()).then_some(parsed)
 }
 
 fn parse_time(time: &str) -> Option<(i64, i64, i64)> {
     let mut t = time.split(':').map(|v| v.parse::<i64>().ok());
     let parsed = (t.next()??, t.next()??, t.next()??);
-    t.next().is_none().then_some(parsed)
+    let (hh, mm, ss) = parsed;
+    let valid = (0..24).contains(&hh) && (0..60).contains(&mm) && (0..=60).contains(&ss);
+    (valid && t.next().is_none()).then_some(parsed)
 }
 
 /// Hora local em epoch, pelo fuso do sistema (`mktime`).
@@ -312,7 +327,22 @@ mod tests {
             label: name.split("_backup_").nth(1).unwrap().to_string(),
             created: String::new(),
             epoch,
+            dated: true,
         }
+    }
+
+    #[test]
+    fn only_dates_written_in_every_name_tell_the_backup_age() {
+        let bases = strings(&["@", "@home"]);
+        let row = |home_dated: bool| {
+            let mut home = candidate("@home", "@home_backup_b", Some(1006));
+            home.dated = home_dated;
+            let groups = group_by_time(vec![candidate("@", "@_backup_a", Some(1000)), home], &bases);
+            assert_eq!(groups.len(), 1);
+            groups[0].backed_up
+        };
+        assert_eq!(row(true), Some(1006));
+        assert_eq!(row(false), None);
     }
 
     #[test]
@@ -363,6 +393,9 @@ mod tests {
         assert_eq!(label_epoch("x"), None);
         assert_eq!(label_epoch("2026-04-26_20:58"), None);
         assert_eq!(label_epoch("antes-do-update"), None);
+        for other_order in ["20-12-2026_10:00:00", "26-12-20_10:00:00", "2026-20-12_10:00:00", "2026-12-32_10:00:00", "2026-12-20_25:00:00", "+026-12-20_10:00:00"] {
+            assert_eq!(label_epoch(other_order), None, "{other_order}");
+        }
     }
 
     #[test]
