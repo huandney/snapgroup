@@ -33,7 +33,7 @@ makepkg -si
 | `snapg list` | Lista grupos existentes (mais recente primeiro) e o Regret ativo, se houver |
 | `snapg restore` | Restauração interativa via TUI: escolhe um checkpoint **ou** o Regret; Regret pendente desfaz sem comando separado |
 | `snapg delete [-y]` | Apaga checkpoints (TUI multi-seleção; `-y` apaga o mais recente sem perguntar) |
-| `snapg space` | Mostra o que ocupa o disco (sistema atual, lixeira, backups órfãos, checkpoints não fixos e fixos) e os itens que mais liberam espaço, e recomenda o que apagar: a lixeira, órfãos com mais de 30 dias e não fixos além dos 5 mais novos do `save` e dos 5 do pacman. Enter abre a lista com a recomendação marcada; o que você confirmar é apagado de vez, sem lixeira |
+| `snapg space` | Mostra o que ocupa o disco (sistema atual, lixeira, backups órfãos, checkpoints não fixos e fixos) e os itens que mais liberam espaço, e recomenda o que apagar: a lixeira, órfãos com mais de 30 dias e não fixos além dos 5 mais novos do `save` e dos 5 do pacman, saves não fixos com mais de 30 dias (menos o último) e o que o snap-pac deixou há mais de 30 dias. Mostra também os outros snapshots do Snapper, que o snapgroup não fez. Enter pergunta direto se apaga os recomendados (começa em "Não", e "Ver a lista" os mostra marcados); `e` abre a lista vazia, para escolher item por item. O que você confirmar é apagado de vez, sem lixeira |
 | `snapg pacman [on\|off]` | Escolhe quem faz os checkpoints das transações do pacman: o snapg (`on`) ou o snap-pac (`off`). Sem argumento, mostra o atual |
 | `snapg log` | Mostra o que cada checkpoint do pacman instalou, atualizou ou removeu |
 | `snapg setup` | Ajustes numa tela só: quem faz os checkpoints do pacman, quantos manter, dias na lixeira e o filtro do restore. Cada mudança é gravada na hora |
@@ -62,7 +62,7 @@ for c in $(sudo snapper --csvout list-configs --columns config | tail -n +2); do
 done
 ```
 
-Para apagá-los (irreversível):
+O `snapg space` já recomenda os com mais de 30 dias. Para apagar todos de uma vez (irreversível):
 
 ```sh
 for c in $(sudo snapper --csvout list-configs --columns config | tail -n +2); do

@@ -327,6 +327,49 @@ pub fn subvol_id(path: &Path) -> Result<u64> {
     Ok(args.treeid)
 }
 
+/// `subvol_id`, com `None` para o que não existe. Abre uma vez só: conferir
+/// antes se existe deixaria uma brecha para quem apaga no meio.
+pub fn subvol_id_if_exists(path: &Path) -> Result<Option<u64>> {
+    match subvol_id(path) {
+        Ok(id) => Ok(Some(id)),
+        Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Id do filesystem btrfs que contém `path`. Os tree ids só valem dentro dele:
+/// dois discos têm os mesmos números. `None` = abriu, e não é btrfs.
+pub fn fs_id(path: &Path) -> Result<Option<[u8; 16]>> {
+    use std::os::fd::AsRawFd;
+    // struct btrfs_ioctl_fs_info_args: 1024 bytes, com o fsid depois de dois u64.
+    #[repr(C)]
+    struct FsInfoArgs {
+        max_id: u64,
+        num_devices: u64,
+        fsid: [u8; 16],
+        rest: [u8; 992],
+    }
+    // _IOR(0x94, 31, struct btrfs_ioctl_fs_info_args), 1024 bytes.
+    const BTRFS_IOC_FS_INFO: u64 = 0x8400_941F;
+    let file = fs::File::open(path).with_context(|| format!("abrir {}", path.display()))?;
+    let mut st = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: fd aberto; fstatfs preenche a struct quando devolve 0.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), st.as_mut_ptr()) } != 0 {
+        bail!("fstatfs {}: {}", path.display(), std::io::Error::last_os_error());
+    }
+    // SAFETY: inicializado acima.
+    if unsafe { st.assume_init() }.f_type != libc::BTRFS_SUPER_MAGIC {
+        return Ok(None);
+    }
+    let mut args = FsInfoArgs { max_id: 0, num_devices: 0, fsid: [0; 16], rest: [0; 992] };
+    // SAFETY: args tem o tamanho que o ioctl espera e vive durante a chamada.
+    let rc = unsafe { libc::ioctl(file.as_raw_fd(), BTRFS_IOC_FS_INFO as _, &mut args) };
+    if rc != 0 {
+        bail!("FS_INFO {}: {}", path.display(), std::io::Error::last_os_error());
+    }
+    Ok(Some(args.fsid))
+}
+
 /// True se o path é um subvolume btrfs (não só diretório): a raiz de todo
 /// subvolume tem o inode 256, a mesma conferência do `btrfs`. Direto no kernel,
 /// sem um processo por consulta que pudesse falhar e passar por "não é".
@@ -443,6 +486,16 @@ mod tests {
         let mut status = 0;
         assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
         assert!(libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGTERM);
+    }
+
+    #[test]
+    fn a_missing_path_is_not_an_error_and_other_filesystems_have_no_id() {
+        use std::path::Path;
+        assert_eq!(super::subvol_id_if_exists(Path::new("/proc/nao-existe")).unwrap(), None);
+        // Existe, mas não é btrfs: o ioctl falha, e isso continua sendo erro.
+        assert!(super::subvol_id_if_exists(Path::new("/proc")).is_err());
+        assert_eq!(super::fs_id(Path::new("/proc")).unwrap(), None);
+        assert!(super::fs_id(Path::new("/proc/nao-existe")).is_err());
     }
 
     #[test]

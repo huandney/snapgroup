@@ -158,6 +158,47 @@ fn origin_label(group: &Group, transactions: Option<&Vec<Transaction>>) -> Strin
     }
 }
 
+/// Snapshots que o snap-pac diz ter criado, por config e número, com o instante.
+/// Logo depois de rodar, o hook dele grava uma linha `==> <config>: <número>`
+/// para cada um. Sem o log não há prova, e o conjunto fica vazio.
+pub fn snap_pac_snapshots() -> HashMap<(String, u32), i64> {
+    std::fs::read(LOG_PATH).map(|log| parse_snap_pac(&String::from_utf8_lossy(&log))).unwrap_or_default()
+}
+
+fn parse_snap_pac(log: &str) -> HashMap<(String, u32), i64> {
+    let mut found = HashMap::new();
+    let mut in_hook = false;
+    for line in log.lines() {
+        if let Some((_, hook)) = line.split_once("] [ALPM] running '") {
+            in_hook = hook.contains("snap-pac-pre.hook'") || hook.contains("snap-pac-post.hook'");
+            continue;
+        }
+        if !in_hook {
+            continue;
+        }
+        let Some((stamp, text)) = line.split_once("] [ALPM-SCRIPTLET] ==> ") else {
+            in_hook = false;
+            continue;
+        };
+        let made = text.split_once(": ").and_then(|(config, number)| Some((config, number.trim().parse::<u32>().ok()?)));
+        let Some((config, number)) = made else {
+            continue;
+        };
+        if let Some(epoch) = stamp_epoch(stamp.trim_start_matches('[')) {
+            // Um número pode voltar a ser usado: vale o último.
+            found.insert((config.to_string(), number), epoch);
+        }
+    }
+    found
+}
+
+/// `2026-11-12T16:06:55-0400`.
+fn stamp_epoch(stamp: &str) -> Option<i64> {
+    let (date, time) = stamp.split_once('T')?;
+    let (time, zone) = time.split_at_checked(8)?;
+    crate::orphan::creation_epoch(&format!("{date} {time} {zone}"))
+}
+
 pub fn is_boot_package(name: &str) -> bool {
     BOOT_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
 }
@@ -459,6 +500,30 @@ mod tests {
     #[test]
     fn an_anchor_at_the_end_reads_a_transaction_not_written_yet() {
         assert_eq!(run("", 1)[0].state, State::NotStarted);
+    }
+
+    #[test]
+    fn snap_pac_snapshots_come_only_from_its_own_hooks() {
+        let log = "\
+[2026-11-12T16:06:55-0400] [ALPM] running '05-snap-pac-pre.hook'...
+[2026-11-12T16:06:55-0400] [ALPM-SCRIPTLET] ==> root: 1551
+[2026-11-12T16:06:56-0400] [ALPM-SCRIPTLET] ==> root_home: 1520
+[2026-11-12T16:06:56-0400] [ALPM] running '10-outro.hook'...
+[2026-11-12T16:06:56-0400] [ALPM-SCRIPTLET] ==> root: 7
+[2026-11-12T16:06:56-0400] [ALPM] transaction started
+[2026-11-12T16:06:58-0400] [ALPM] running 'zz-snap-pac-post.hook'...
+[2026-11-12T16:06:59-0400] [ALPM-SCRIPTLET] ==> root: 1552
+[2026-11-12T16:06:59-0400] [ALPM-SCRIPTLET] ==> root: nada
+[2026-11-12T16:07:00-0400] [PACMAN] Running 'pacman -Q'
+[2026-11-12T16:07:00-0400] [ALPM-SCRIPTLET] ==> root: 8
+";
+        let found = super::parse_snap_pac(log);
+        let mut keys: Vec<(&str, u32)> = found.keys().map(|(config, n)| (config.as_str(), *n)).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, [("root", 1551), ("root", 1552), ("root_home", 1520)]);
+        assert_eq!(found[&("root".to_string(), 1552)] - found[&("root".to_string(), 1551)], 4);
+        // 20:06:55 UTC.
+        assert_eq!(found[&("root".to_string(), 1551)] % 86_400, 20 * 3600 + 6 * 60 + 55);
     }
 
     #[test]
